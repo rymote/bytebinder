@@ -29,9 +29,12 @@ TEST_CASE("process::find_xrefs locates a call to a known function", "[process][f
     bytebinder_test_call_marker_helper();
 
     auto current_process = bb::process::current();
+    const auto modules = current_process.modules();
+    REQUIRE_FALSE(modules.empty());
+    // Without a module this decodes every system library too, which takes minutes on an Intel Mac.
     auto xrefs = current_process.find_xrefs(
         reinterpret_cast<uintptr_t>(&bytebinder_test_marker_function),
-        std::nullopt, 0);
+        modules.front().name, 0);
 
     bool found_call = false;
     for (const auto& entry : xrefs) {

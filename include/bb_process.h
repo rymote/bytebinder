@@ -203,7 +203,8 @@ namespace bytebinder {
          *        instruction whose computed target equals @p target_address.
          *        Recognized kinds: direct CALL/JMP/Jcc, RIP-relative LEA, and
          *        RIP-relative MOV (load vs store inferred from operand 0).
-         *        @p max_results = 0 means unlimited.
+         *        @p max_results = 0 means unlimited. Without a module, the system
+         *        libraries are read too, which can take minutes on macOS.
          */
         [[nodiscard]] std::vector<xref> find_xrefs(
             uintptr_t target_address,

@@ -26,9 +26,9 @@ TEST_CASE("process::symbolize round-trips an address back to its name", "[proces
     REQUIRE(resolved_function.has_value());
     const auto symbolized = current_process.symbolize(resolved_function->address);
     REQUIRE(symbolized.has_value());
-#if defined(__APPLE__)
-    // libSystem exports memcpy as an alias that shares its address with
-    // memmove and _platform_memmove, so any of those names is a valid answer.
+#if defined(__APPLE__) || BYTEBINDER_HAS_ASAN
+    // libSystem and AddressSanitizer both export memcpy under several names
+    // that share one address, so any of those names is a valid answer.
     REQUIRE(symbolized->symbol.address == resolved_function->address);
 #else
     REQUIRE(symbolized->symbol.name == library_function);

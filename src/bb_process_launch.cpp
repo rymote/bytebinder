@@ -65,6 +65,11 @@ namespace bytebinder {
         // The reverse of how CommandLineToArgvW and the C runtime split a command line.
         void append_quoted(std::wstring& command_line, const std::wstring& argument) {
             if (!command_line.empty()) command_line.push_back(L' ');
+            // cmd.exe does not read its own arguments this way, so quotes only go where they are needed.
+            if (!argument.empty() && argument.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+                command_line += argument;
+                return;
+            }
             command_line.push_back(L'"');
             size_t backslashes = 0;
             for (const wchar_t character : argument) {
