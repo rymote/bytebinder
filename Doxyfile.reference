@@ -1,0 +1,18 @@
+# The online API reference: the public headers as XML. Run it from the root of the repository.
+PROJECT_NAME           = bytebinder
+PROJECT_BRIEF          = "Low-level memory manipulation and management library"
+INPUT                  = include
+FILE_PATTERNS          = *.h
+EXCLUDE                = include/bb_pch.h include/bb_macros.h
+EXCLUDE_SYMBOLS        = bytebinder::detail bytebinder::detail::* bytebinder::mem::_heap bytebinder::mem::_storage bytebinder::mem::heap bytebinder::mem::storage heap storage
+JAVADOC_AUTOBRIEF      = YES
+MACRO_EXPANSION        = YES
+EXPAND_ONLY_PREDEF     = YES
+PREDEFINED             = BYTEBINDER_API= __cplusplus=202002L
+GENERATE_HTML          = NO
+GENERATE_LATEX         = NO
+GENERATE_XML           = YES
+XML_PROGRAMLISTING     = NO
+OUTPUT_DIRECTORY       = build/reference
+QUIET                  = YES
+WARN_IF_UNDOCUMENTED   = NO

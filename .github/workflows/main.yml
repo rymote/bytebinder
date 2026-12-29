@@ -159,45 +159,29 @@ jobs:
         run: arm-linux-gnueabihf-g++ -std=c++20 -c src/bb_remote_accessor.cpp -Iinclude -fsyntax-only
 
   release:
-    name: Publish per-variant release zips
+    name: Publish the release
     needs: [build, check_packages, sanitizers, cross_arch_syntax_check]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: incoming
           pattern: bytebinder-*
           merge-multiple: true
 
-      - name: Determine release identity
-        shell: bash
+      - name: Write the API reference
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            echo "RELEASE_KIND=tag" >> "$GITHUB_ENV"
-          else
-            SHORT_SHA="${GITHUB_SHA::7}"
-            echo "RELEASE_KIND=master" >> "$GITHUB_ENV"
-            echo "MASTER_TAG=master-${SHORT_SHA}" >> "$GITHUB_ENV"
-            echo "SHORT_SHA=${SHORT_SHA}" >> "$GITHUB_ENV"
-          fi
-          ls -la incoming/
-
-      - name: Publish tagged release
-        if: env.RELEASE_KIND == 'tag'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: Release ${{ github.ref_name }}
-          draft: false
-          prerelease: false
-          files: incoming/*.zip
+          sudo apt-get update && sudo apt-get install -y doxygen
+          mkdir -p build/reference
+          doxygen Doxyfile.reference
 
       # The output stays out of the public log. The release page of the product shows what went wrong.
       - name: Finish tagged release
-        if: env.RELEASE_KIND == 'tag'
         shell: bash
         env:
           RYMOTE_RELEASE_TOKEN: ${{ secrets.RYMOTE_RELEASE_TOKEN }}
@@ -207,28 +191,29 @@ jobs:
             echo "::error::The release secrets are not set."
             exit 1
           fi
+          # A published version cannot be sent again, so a second run of this job goes on to the next step.
+          if curl -fsI --max-time 20 -o /dev/null "https://get.rymote.io/bytebinder/${GITHUB_REF_NAME#v}/SHA256SUMS" 2> /dev/null; then
+            echo "This version is already published."
+            exit 0
+          fi
           RELEASE_SCRIPT="${RUNNER_TEMP}/finish-release"
           if curl -fsSL "${RELEASE_ENDPOINT%/}/api/publish/v1/script" -o "${RELEASE_SCRIPT}" > /dev/null 2>&1 \
-            && sh "${RELEASE_SCRIPT}" --office "${RELEASE_ENDPOINT%/}" --version "${GITHUB_REF_NAME#v}" incoming/*.zip > /dev/null 2>&1; then
+            && sh "${RELEASE_SCRIPT}" --office "${RELEASE_ENDPOINT%/}" --version "${GITHUB_REF_NAME#v}" --docs-library "api=build/reference/xml" incoming/*.zip > /dev/null 2>&1; then
             echo "Release finished."
           else
             echo "::error::The release could not be finished."
             exit 1
           fi
 
-      - name: Publish per-commit master release
-        if: env.RELEASE_KIND == 'master'
+      # Last, so the links work and the release in Rymote Office keeps its own text.
+      - name: Write the download table
+        run: bash .github/scripts/write_download_table.sh "${GITHUB_REF_NAME#v}" incoming > release_text.md
+
+      - name: Publish tagged release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ env.MASTER_TAG }}
-          name: Build ${{ env.SHORT_SHA }}
-          body: |
-            Built from `master` at commit
-            [`${{ env.SHORT_SHA }}`](https://github.com/${{ github.repository }}/commit/${{ github.sha }}).
-
-            One zip per OS × config × link-type variant; each zip contains the
-            headers, the libraries, and the files `find_package(bytebinder)` needs.
+          tag_name: ${{ github.ref_name }}
+          name: Release ${{ github.ref_name }}
+          body_path: release_text.md
           draft: false
           prerelease: false
-          make_latest: true
-          files: incoming/*.zip

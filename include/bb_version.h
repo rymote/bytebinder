@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-/// @brief Semantic version string of the linked bytebinder build, e.g. "0.3.0".
+/// @brief Semantic version string of the linked bytebinder build, e.g. "1.0.0".
 BYTEBINDER_API const char* bytebinder_version(void);
 
 /// @brief Monotonically increasing ABI revision. Bump this in src/bb_version.cpp
