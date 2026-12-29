@@ -22,11 +22,12 @@ namespace bytebinder {
         ZydisDecoder& shared_decoder() {
             static ZydisDecoder instance = []() {
                 ZydisDecoder decoder;
-#if defined(__x86_64__) || defined(_M_X64)
-                ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
-#else
-                ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
-#endif
+                // Any 64-bit host reads x86_64 code, also one that cannot run it.
+                if constexpr (sizeof(void*) == 8) {
+                    ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+                } else {
+                    ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
+                }
                 return decoder;
             }();
             return instance;

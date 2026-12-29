@@ -8,7 +8,7 @@
 //  - Windows: the debugger controls the whole process (DebugActiveProcess).
 //  - Linux: it ptrace-attaches and the target is left stopped, so it must be
 //    kicked off with an initial continue before the first event arrives.
-//  - macOS (x86_64): it rides Mach exception ports; the target keeps running.
+//  - macOS: it rides Mach exception ports; the target keeps running.
 //
 // Usage: 10_find_what_writes <pid> <hex-address>
 

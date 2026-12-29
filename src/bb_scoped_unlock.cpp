@@ -93,9 +93,15 @@ namespace bytebinder {
 
             address = reinterpret_cast<void*>(aligned_start);
             length = aligned_end - aligned_start;
-            original_protection = darwin::change_protection(
-                mach_task_self(), aligned_start, length,
-                protection::read | protection::write | protection::execute);
+            int unlocked_protection = protection::read | protection::write | protection::execute;
+#if defined(__aarch64__)
+            if (darwin::query_protection(mach_task_self(), aligned_start).value_or(protection::none) & protection::execute) {
+                throw memory_operation_exception("Code cannot be unlocked for writing on Apple silicon. Use write_code or mem's write functions.",
+                                                  memory_error_code::PROTECTION_CHANGE_FAILED);
+            }
+            unlocked_protection = protection::read | protection::write;
+#endif
+            original_protection = darwin::change_protection(mach_task_self(), aligned_start, length, unlocked_protection);
         }
 
         scoped_unlock::~scoped_unlock() {
@@ -126,6 +132,9 @@ namespace bytebinder {
         }
 
         scoped_unlock::~scoped_unlock() {
+        #if defined(__aarch64__) || defined(__arm__)
+            __builtin___clear_cache(static_cast<char*>(address), static_cast<char*>(address) + length);
+        #endif
             if (mprotect(address, length, original_protection) != 0) {
                 std::cerr << "Failed to restore original memory protection." << std::endl;
             }

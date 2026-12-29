@@ -13,14 +13,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # PolyHook only targets x86, so macOS builds on the Intel runner.
-        os: [windows-latest, ubuntu-latest, macos-15-intel]
+        # macos-15 and ubuntu-24.04-arm are arm64, where bytebinder has its own hooks. PolyHook covers x86.
+        os: [windows-latest, ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, macos-15]
         build_type: [Release, Debug]
         link_type: [static, shared]
+        include:
+          - { os: windows-latest, platform: windows }
+          - { os: ubuntu-latest, platform: linux-x64 }
+          - { os: ubuntu-24.04-arm, platform: linux-arm64 }
+          - { os: macos-15-intel, platform: macos-x64 }
+          - { os: macos-15, platform: macos-arm64 }
     runs-on: ${{ matrix.os }}
-
-    env:
-      PROJECT_NAME: bytebinder
 
     steps:
       - name: Checkout code
@@ -69,72 +72,64 @@ jobs:
         working-directory: build
         run: ctest --output-on-failure --timeout 60 -C ${{ matrix.build_type }}
 
-      - name: Resolve release version
-        if: github.event_name == 'push'
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            echo "RELEASE_VERSION=${GITHUB_REF_NAME,,}" >> "$GITHUB_ENV"
-          else
-            echo "RELEASE_VERSION=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
-          fi
-          echo "OS_NAME=$(echo ${{ matrix.os }} | sed 's/-latest//' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
-          echo "BUILD_TYPE_LOWER=$(echo '${{ matrix.build_type }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
-
-      - name: Package variant zip (include + lib)
-        if: github.event_name == 'push'
+      - name: Package
         shell: bash
         run: |
           set -euo pipefail
-          STAGE="bytebinder-${OS_NAME}-${RELEASE_VERSION}-${BUILD_TYPE_LOWER}-${{ matrix.link_type }}"
-          mkdir -p "${STAGE}/include" "${STAGE}/lib"
-          cp -r include/. "${STAGE}/include/"
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            if [[ "${{ matrix.link_type }}" == "shared" ]]; then
-              cp "build/lib/${{ matrix.build_type }}/${{ env.PROJECT_NAME }}.dll" "${STAGE}/lib/"
-              if [[ -f "build/lib/${{ matrix.build_type }}/${{ env.PROJECT_NAME }}.lib" ]]; then
-                cp "build/lib/${{ matrix.build_type }}/${{ env.PROJECT_NAME }}.lib" "${STAGE}/lib/"
-              fi
-              if [[ -f "build/lib/${{ matrix.build_type }}/${{ env.PROJECT_NAME }}.pdb" ]]; then
-                cp "build/lib/${{ matrix.build_type }}/${{ env.PROJECT_NAME }}.pdb" "${STAGE}/lib/"
-              fi
-            else
-              cp "build/lib/${{ matrix.build_type }}/${{ env.PROJECT_NAME }}.lib" "${STAGE}/lib/"
-            fi
-          elif [[ "$RUNNER_OS" == "macOS" ]]; then
-            if [[ "${{ matrix.link_type }}" == "shared" ]]; then
-              cp build/lib/lib${{ env.PROJECT_NAME }}*.dylib "${STAGE}/lib/"
-            else
-              cp build/lib/lib${{ env.PROJECT_NAME }}.a "${STAGE}/lib/"
-            fi
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
           else
-            if [[ "${{ matrix.link_type }}" == "shared" ]]; then
-              cp build/lib/lib${{ env.PROJECT_NAME }}.so* "${STAGE}/lib/"
-            else
-              cp build/lib/lib${{ env.PROJECT_NAME }}.a "${STAGE}/lib/"
-            fi
+            VERSION="${GITHUB_SHA::7}"
           fi
-          ZIP_NAME="${STAGE}.zip"
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            7z a -tzip "${ZIP_NAME}" "${STAGE}" >/dev/null
-          else
-            zip -r "${ZIP_NAME}" "${STAGE}"
-          fi
-          echo "ZIP_PATH=${ZIP_NAME}" >> "$GITHUB_ENV"
-          ls -la "${ZIP_NAME}"
+          PACKAGE="$(echo "bytebinder-${{ matrix.platform }}-${VERSION}-${{ matrix.build_type }}-${{ matrix.link_type }}" | tr '[:upper:]' '[:lower:]')"
+          cmake --install build --config ${{ matrix.build_type }} --prefix "${PACKAGE}"
+          cmake -E tar cf "${PACKAGE}.zip" --format=zip "${PACKAGE}"
+          echo "PACKAGE_PATH=${PACKAGE}.zip" >> "$GITHUB_ENV"
+          ls -la "${PACKAGE}.zip"
 
-      - name: Upload variant zip as artifact
-        if: github.event_name == 'push'
+      - name: Upload package
         uses: actions/upload-artifact@v4
         with:
-          name: bytebinder-${{ runner.os }}-${{ matrix.build_type }}-${{ matrix.link_type }}
-          path: ${{ env.ZIP_PATH }}
+          name: bytebinder-${{ matrix.platform }}-${{ matrix.build_type }}-${{ matrix.link_type }}
+          path: ${{ env.PACKAGE_PATH }}
           retention-days: 14
           if-no-files-found: error
 
+  check_packages:
+    name: Build from packages / ${{ matrix.platform }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, platform: windows }
+          - { os: ubuntu-latest, platform: linux-x64 }
+          - { os: ubuntu-24.04-arm, platform: linux-arm64 }
+          - { os: macos-15-intel, platform: macos-x64 }
+          - { os: macos-15, platform: macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      # Without the sources, a package that still needs them fails here.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tests/package
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          pattern: bytebinder-${{ matrix.platform }}-*
+          merge-multiple: true
+      - name: Build and run a program with each package
+        shell: bash
+        run: bash tests/package/check_packages.sh packages
+
   sanitizers:
-    name: AddressSanitizer + UBSan
-    runs-on: ubuntu-latest
+    name: AddressSanitizer + UBSan / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -165,7 +160,7 @@ jobs:
 
   release:
     name: Publish per-variant release zips
-    needs: [build, sanitizers, cross_arch_syntax_check]
+    needs: [build, check_packages, sanitizers, cross_arch_syntax_check]
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
     permissions:
@@ -200,6 +195,27 @@ jobs:
           prerelease: false
           files: incoming/*.zip
 
+      # The output stays out of the public log. The release page of the product shows what went wrong.
+      - name: Finish tagged release
+        if: env.RELEASE_KIND == 'tag'
+        shell: bash
+        env:
+          RYMOTE_RELEASE_TOKEN: ${{ secrets.RYMOTE_RELEASE_TOKEN }}
+          RELEASE_ENDPOINT: ${{ secrets.RELEASE_ENDPOINT }}
+        run: |
+          if [[ -z "${RYMOTE_RELEASE_TOKEN}" || -z "${RELEASE_ENDPOINT}" ]]; then
+            echo "::error::The release secrets are not set."
+            exit 1
+          fi
+          RELEASE_SCRIPT="${RUNNER_TEMP}/finish-release"
+          if curl -fsSL "${RELEASE_ENDPOINT%/}/api/publish/v1/script" -o "${RELEASE_SCRIPT}" > /dev/null 2>&1 \
+            && sh "${RELEASE_SCRIPT}" --office "${RELEASE_ENDPOINT%/}" --version "${GITHUB_REF_NAME#v}" incoming/*.zip > /dev/null 2>&1; then
+            echo "Release finished."
+          else
+            echo "::error::The release could not be finished."
+            exit 1
+          fi
+
       - name: Publish per-commit master release
         if: env.RELEASE_KIND == 'master'
         uses: softprops/action-gh-release@v2
@@ -211,7 +227,7 @@ jobs:
             [`${{ env.SHORT_SHA }}`](https://github.com/${{ github.repository }}/commit/${{ github.sha }}).
 
             One zip per OS × config × link-type variant; each zip contains the
-            public headers under `include/` and the built library under `lib/`.
+            headers, the libraries, and the files `find_package(bytebinder)` needs.
           draft: false
           prerelease: false
           make_latest: true

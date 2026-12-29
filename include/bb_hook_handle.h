@@ -9,9 +9,8 @@
 
 #include "bb_api.h"
 
-#include <polyhook2/Detour/ADetour.hpp>
-
 namespace bytebinder {
+    class function_detour;
     class mem;
 
     /**
@@ -27,8 +26,8 @@ namespace bytebinder {
         bool unhook();
 
     private:
-        explicit hook_handle(PLH::Detour* detour) : detour_pointer(detour) {}
-        PLH::Detour* detour_pointer = nullptr;
+        explicit hook_handle(function_detour* detour) : detour_pointer(detour) {}
+        function_detour* detour_pointer = nullptr;
         friend class mem;
     };
 }

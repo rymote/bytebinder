@@ -17,7 +17,7 @@
  */
 
 #include "bb_mem.h"
-#include <polyhook2/ErrorLog.hpp>
+#include "bb_function_detour.h"
 
 #if defined(__APPLE__)
     #include "bb_darwin.h"
@@ -26,19 +26,45 @@
     #include <mach-o/loader.h>
 #endif
 
+#if defined(__aarch64__) && !defined(_WIN32)
+    #define BYTEBINDER_NATIVE_ARM64 1
+    #include "bb_arm64_absolute_jump.h"
+    #include "bb_code_patcher.h"
+    #include "bb_hook_slot_allocator.h"
+#else
+    #define BYTEBINDER_NATIVE_ARM64 0
+#endif
+
 namespace bytebinder {
     namespace {
-        class stderr_polyhook_logger : public PLH::Logger {
-        public:
-            void log(const std::string& message, PLH::ErrorLevel level) override {
-                if (level == PLH::ErrorLevel::INFO) {
-                    return;
-                }
-                const char* level_name = (level == PLH::ErrorLevel::SEV) ? "SEV" : "WARN";
-                std::cerr << "[bytebinder/polyhook][" << level_name << "] "
-                          << message << std::endl;
+        std::vector<std::unique_ptr<function_detour>> detours;
+
+#if BYTEBINDER_NATIVE_ARM64 && defined(__APPLE__)
+        // macOS refuses memory that is writable and executable at once here.
+        constexpr int new_code_protection = PROT_READ | PROT_WRITE;
+#elif !defined(_WIN32)
+        constexpr int new_code_protection = PROT_READ | PROT_WRITE | PROT_EXEC;
+#endif
+
+        void write_instructions(memory_accessor& accessor, uintptr_t address, std::span<const uint8_t> code, const char* failure) {
+#if BYTEBINDER_NATIVE_ARM64
+            if (address % arm64::instruction_size != 0) {
+                throw memory_operation_exception("arm64 instructions have to start at a multiple of 4.", memory_error_code::INVALID_OPERATION);
             }
-        };
+            if (accessor.is_local()) {
+                arm64::patch_code(address, code);
+                return;
+            }
+#endif
+            if (accessor.write(address, code.data(), code.size()) != code.size()) {
+                throw memory_operation_exception(failure, memory_error_code::WRITE_FAILED);
+            }
+        }
+
+        template<typename Instruction>
+        std::span<const uint8_t> code_of(const Instruction& instruction) {
+            return {reinterpret_cast<const uint8_t*>(&instruction), sizeof(instruction)};
+        }
     }
 
     mem::mem(uintptr_t address)
@@ -51,19 +77,9 @@ namespace bytebinder {
           accessor(&local_accessor::instance()) {}
 
     std::atomic_bool mem::dry_run_mode{false};
-    std::vector<std::unique_ptr<PLH::Detour>> mem::detours;
     std::mutex mem::global_mutex;
     mem::_storage mem::storage;
     mem::_heap mem::heap;
-
-    namespace {
-        struct polyhook_logger_installer {
-            polyhook_logger_installer() {
-                PLH::Log::registerLogger(std::make_shared<stderr_polyhook_logger>());
-            }
-        };
-        const polyhook_logger_installer polyhook_logger_installer_instance;
-    }
 
     void mem::init(const char* module, uintptr_t requested_base, size_t requested_size) {
         std::lock_guard<std::mutex> guard(global_mutex);
@@ -197,7 +213,7 @@ namespace bytebinder {
         #else
             mem::heap.data = reinterpret_cast<uintptr_t>(
                 mmap(nullptr, mem::heap.size,
-                     PROT_READ | PROT_WRITE | PROT_EXEC,
+                     new_code_protection,
                      MAP_PRIVATE | MAP_ANON, -1, 0));
             if (mem::heap.data == reinterpret_cast<uintptr_t>(MAP_FAILED)) {
                 throw memory_operation_exception("Failed to allocate heap memory.",
@@ -227,6 +243,10 @@ namespace bytebinder {
                 throw memory_operation_exception("Failed to set executable protection.",
                                                   memory_error_code::PROTECTION_CHANGE_FAILED);
             }
+        #if BYTEBINDER_NATIVE_ARM64
+            auto* const code_start = reinterpret_cast<char*>(region.address);
+            __builtin___clear_cache(code_start, code_start + size);
+        #endif
         #endif
     }
 
@@ -238,30 +258,50 @@ namespace bytebinder {
         return dry_run_mode.load(std::memory_order_acquire);
     }
 
+    hook_handle mem::install_hook(void* detour_function, void** original_function) {
+#if BYTEBINDER_NATIVE_ARM64
+        const auto first_instruction = read<uint32_t>();
+        const bool is_call_site = arm64::is_call(first_instruction);
+        const uintptr_t called_function = address + static_cast<uintptr_t>(arm64::signed_field(first_instruction, 0, 26) * arm64::instruction_size);
+#else
+        const bool is_call_site = read<uint8_t>() == 0xE8;
+        const uintptr_t called_function = is_call_site ? rip(1).address : 0;
+#endif
+        if (is_call_site) {
+            if (original_function != nullptr) *original_function = reinterpret_cast<void*>(called_function);
+            set_call(detour_function);
+            return hook_handle();
+        }
+
+        const std::lock_guard<std::mutex> guard(global_mutex);
+        detours.push_back(function_detour::install(address, reinterpret_cast<uintptr_t>(detour_function), reinterpret_cast<uintptr_t*>(original_function)));
+        return hook_handle(detours.back().get());
+    }
+
     bool mem::unhook(hook_handle& handle) {
         if (!handle.installed()) {
             return false;
         }
         std::lock_guard<std::mutex> guard(global_mutex);
-        for (auto detour_iter = detours.begin(); detour_iter != detours.end(); ++detour_iter) {
-            if (detour_iter->get() != handle.detour_pointer) {
-                continue;
-            }
-            const bool unhooked = (*detour_iter)->unHook();
-            detours.erase(detour_iter);
-            handle.detour_pointer = nullptr;
-            return unhooked;
-        }
+        const auto detour = std::find_if(detours.begin(), detours.end(), [&handle](const auto& candidate) {
+            return candidate.get() == handle.detour_pointer;
+        });
         handle.detour_pointer = nullptr;
-        return false;
+        if (detour == detours.end()) {
+            return false;
+        }
+        const bool unhooked = (*detour)->remove();
+        detours.erase(detour);
+        return unhooked;
     }
 
     void mem::unhook_all() {
         std::lock_guard<std::mutex> guard(global_mutex);
-        for (auto& detour : detours) {
-            detour->unHook();
+        // Hooks of the same function sit on top of each other, so the last one goes first.
+        while (!detours.empty()) {
+            detours.back()->remove();
+            detours.pop_back();
         }
-        detours.clear();
     }
 
     bool mem::valid() const {
@@ -288,20 +328,34 @@ namespace bytebinder {
     }
 
     void mem::nop(size_t size) const {
-        if (is_dry_run()) {
+#if BYTEBINDER_NATIVE_ARM64
+        if (size % arm64::instruction_size != 0) {
+            throw memory_operation_exception("arm64 instructions take 4 bytes each, so the size has to be a multiple of 4.",
+                                              memory_error_code::INVALID_OPERATION);
+        }
+#endif
+        if (is_dry_run() || size == 0) {
             return;
         }
-        std::vector<uint8_t> nop_buffer(size, 0x90);
-        if (accessor->write(address, nop_buffer.data(), size) != size) {
-            throw memory_operation_exception("Failed to write NOP sequence.",
-                                              memory_error_code::WRITE_FAILED);
-        }
+#if BYTEBINDER_NATIVE_ARM64
+        const std::vector<uint32_t> instructions(size / arm64::instruction_size, arm64::no_operation);
+        const std::span<const uint8_t> code(reinterpret_cast<const uint8_t*>(instructions.data()), size);
+#else
+        const std::vector<uint8_t> code(size, 0x90);
+#endif
+        write_instructions(*accessor, address, code, "Failed to write NOP sequence.");
     }
 
     void mem::ret() {
-        if (!is_dry_run()) {
-            set<uint8_t>(0xC3);
+        if (is_dry_run()) {
+            return;
         }
+#if BYTEBINDER_NATIVE_ARM64
+        constexpr uint32_t instruction = arm64::return_to_caller;
+#else
+        constexpr uint8_t instruction = 0xC3;
+#endif
+        write_instructions(*accessor, address, code_of(instruction), "Write failed.");
     }
 
     mem mem::jmp(uintptr_t function) {
@@ -309,44 +363,38 @@ namespace bytebinder {
             return *this;
         }
 
+#if BYTEBINDER_NATIVE_ARM64
+        const arm64::absolute_jump encoded_jump(function);
+#else
+        std::array<uint8_t, sizeof(void*) == 8 ? 12 : 7> encoded_jump{};
         if constexpr (sizeof(void*) == 8) {
-            uint8_t encoded_jump[12] = {
-                0x48, 0xB8,
-                0, 0, 0, 0, 0, 0, 0, 0,
-                0xFF, 0xE0
-            };
-            std::memcpy(encoded_jump + 2, &function, sizeof(uintptr_t));
-            if (accessor->write(address, encoded_jump, sizeof(encoded_jump))
-                != sizeof(encoded_jump)) {
-                throw memory_operation_exception("Failed to write absolute jump.",
-                                                  memory_error_code::WRITE_FAILED);
-            }
+            encoded_jump = { 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0 };
+            std::memcpy(encoded_jump.data() + 2, &function, sizeof(function));
         } else {
-            uint8_t encoded_jump[7] = { 0xB8, 0, 0, 0, 0, 0xFF, 0xE0 };
-            const uint32_t target = static_cast<uint32_t>(function);
-            std::memcpy(encoded_jump + 1, &target, sizeof(target));
-            if (accessor->write(address, encoded_jump, sizeof(encoded_jump))
-                != sizeof(encoded_jump)) {
-                throw memory_operation_exception("Failed to write absolute jump.",
-                                                  memory_error_code::WRITE_FAILED);
-            }
+            encoded_jump = { 0xB8, 0, 0, 0, 0, 0xFF, 0xE0 };
+            std::memcpy(encoded_jump.data() + 1, &function, sizeof(function));
         }
-
+#endif
+        write_instructions(*accessor, address, code_of(encoded_jump), "Failed to write absolute jump.");
         return *this;
     }
 
     void mem::call(uintptr_t function) {
+#if BYTEBINDER_NATIVE_ARM64
+        if (!arm64::is_branch_in_reach(address, function)) {
+            throw memory_operation_exception("A call reaches 128 MiB on arm64 and this function is further away. Use set_call instead.",
+                                              memory_error_code::INVALID_OPERATION);
+        }
+        const uint32_t encoded_call = arm64::encode_call(address, function);
+#else
+        std::array<uint8_t, 5> encoded_call = { 0xE8, 0, 0, 0, 0 };
+        const int32_t relative = static_cast<int32_t>(function - address - 5);
+        std::memcpy(encoded_call.data() + 1, &relative, sizeof(relative));
+#endif
         if (is_dry_run()) {
             return;
         }
-        uint8_t encoded_call[5] = { 0xE8, 0, 0, 0, 0 };
-        const int32_t relative = static_cast<int32_t>(function - address - 5);
-        std::memcpy(encoded_call + 1, &relative, sizeof(relative));
-        if (accessor->write(address, encoded_call, sizeof(encoded_call))
-            != sizeof(encoded_call)) {
-            throw memory_operation_exception("Failed to write relative call.",
-                                              memory_error_code::WRITE_FAILED);
-        }
+        write_instructions(*accessor, address, code_of(encoded_call), "Failed to write relative call.");
     }
 
     void mem::set_call(void* target) {
@@ -359,10 +407,24 @@ namespace bytebinder {
                 "is not supported.",
                 memory_error_code::INVALID_OPERATION);
         }
+#if BYTEBINDER_NATIVE_ARM64
+        const uintptr_t function = reinterpret_cast<uintptr_t>(target);
+        if (arm64::is_branch_in_reach(address, function)) {
+            call(function);
+            return;
+        }
+        const auto trampoline = arm64::hook_slot_allocator::instance().allocate_near(address, {});
+        if (!trampoline.has_value()) {
+            throw memory_operation_exception("No free memory within 128 MiB of the call.", memory_error_code::ALLOCATION_FAILED);
+        }
+        arm64::patch_code(*trampoline, code_of(arm64::absolute_jump(function)));
+        call(*trampoline);
+#else
         constexpr size_t trampoline_size = sizeof(void*) == 8 ? 12 : 7;
         mem trampoline = alloc_near(address, trampoline_size);
         trampoline.jmp(reinterpret_cast<uintptr_t>(target));
         call(trampoline.address);
+#endif
     }
 
     bool mem::compare(const void* buffer, size_t size) const {
@@ -400,7 +462,11 @@ namespace bytebinder {
     }
 
     namespace {
+#if BYTEBINDER_NATIVE_ARM64
+        constexpr int64_t REL32_RANGE_LIMIT = arm64::branch_reach - 0x10000;
+#else
         constexpr int64_t REL32_RANGE_LIMIT = 0x7FFF0000LL;
+#endif
 
 #if defined(__APPLE__)
         std::vector<std::pair<uintptr_t, uintptr_t>> read_process_mappings() {
@@ -514,7 +580,7 @@ namespace bytebinder {
         auto try_mmap_at = [&](uintptr_t candidate_address) -> uintptr_t {
             void* allocated = mmap(reinterpret_cast<void*>(candidate_address),
                                     aligned_size,
-                                    PROT_READ | PROT_WRITE | PROT_EXEC,
+                                    new_code_protection,
                                     MAP_PRIVATE | MAP_ANONYMOUS | placement_flags,
                                     -1, 0);
             if (allocated == MAP_FAILED) {

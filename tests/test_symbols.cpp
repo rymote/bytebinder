@@ -3,9 +3,18 @@
 #include "test_support.h"
 
 #if !defined(_WIN32)
+namespace {
+#if defined(__linux__) && defined(__aarch64__)
+    // glibc chooses its memcpy when the program starts here, so that symbol has no address of its own.
+    constexpr const char* library_function = "qsort";
+#else
+    constexpr const char* library_function = "memcpy";
+#endif
+}
+
 TEST_CASE("process::resolve_symbol finds a libc dynamic symbol", "[process][symbols]") {
     auto current_process = bb::process::current();
-    const auto resolved = current_process.resolve_symbol("memcpy");
+    const auto resolved = current_process.resolve_symbol(library_function);
     REQUIRE(resolved.has_value());
     REQUIRE(resolved->address != 0);
     REQUIRE_FALSE(resolved->module_name.empty());
@@ -13,16 +22,16 @@ TEST_CASE("process::resolve_symbol finds a libc dynamic symbol", "[process][symb
 
 TEST_CASE("process::symbolize round-trips an address back to its name", "[process][symbols]") {
     auto current_process = bb::process::current();
-    const auto resolved_memcpy = current_process.resolve_symbol("memcpy");
-    REQUIRE(resolved_memcpy.has_value());
-    const auto symbolized = current_process.symbolize(resolved_memcpy->address);
+    const auto resolved_function = current_process.resolve_symbol(library_function);
+    REQUIRE(resolved_function.has_value());
+    const auto symbolized = current_process.symbolize(resolved_function->address);
     REQUIRE(symbolized.has_value());
 #if defined(__APPLE__)
     // libSystem exports memcpy as an alias that shares its address with
     // memmove and _platform_memmove, so any of those names is a valid answer.
-    REQUIRE(symbolized->symbol.address == resolved_memcpy->address);
+    REQUIRE(symbolized->symbol.address == resolved_function->address);
 #else
-    REQUIRE(symbolized->symbol.name == "memcpy");
+    REQUIRE(symbolized->symbol.name == library_function);
 #endif
 }
 #endif

@@ -3,6 +3,14 @@
 #include "test_support.h"
 #include "fake_remote_accessor.h"
 
+namespace {
+#if BYTEBINDER_TEST_ARM64
+    constexpr uint8_t first_return_byte = 0xC0;
+#else
+    constexpr uint8_t first_return_byte = 0xC3;
+#endif
+}
+
 TEST_CASE("Initialization and address calculation", "[mem]") {
     bb::mem::init(nullptr, reinterpret_cast<uintptr_t>(buffer), sizeof(buffer));
     bb::mem memory(reinterpret_cast<void*>(buffer));
@@ -85,6 +93,14 @@ TEST_CASE("Memory operations using mem.get and mem.set", "[mem]") {
 TEST_CASE("NOP operation", "[mem]") {
     memset(buffer, 0, sizeof(buffer));
     bb::mem memory(reinterpret_cast<void*>(buffer + 50));
+#if BYTEBINDER_TEST_ARM64
+    REQUIRE_THROWS_AS(memory.nop(10), bb::memory_operation_exception);
+    memory.add(2).nop(8);
+    const uint8_t expected[] = {0x1F, 0x20, 0x03, 0xD5, 0x1F, 0x20, 0x03, 0xD5};
+    REQUIRE(memcmp(buffer + 52, expected, sizeof(expected)) == 0);
+    REQUIRE(buffer[51] == 0);
+    REQUIRE(buffer[60] == 0);
+#else
     memory.nop(10);
 
     SECTION("Buffer contains NOPs at correct position") {
@@ -92,19 +108,34 @@ TEST_CASE("NOP operation", "[mem]") {
             REQUIRE(buffer[50 + i] == 0x90);
         }
     }
+#endif
 }
 
 TEST_CASE("RET operation sets correct opcode", "[mem]") {
     bb::mem memory(reinterpret_cast<void*>(buffer));
     memory.ret();
 
-    REQUIRE(buffer[0] == 0xC3);
+    REQUIRE(buffer[0] == first_return_byte);
 }
 
 TEST_CASE("JMP and CALL operations", "[mem]") {
     bb::mem memory(reinterpret_cast<void*>(buffer));
     uintptr_t fake_function = reinterpret_cast<uintptr_t>(buffer) + 200;
 
+#if BYTEBINDER_TEST_ARM64
+    SECTION("JMP loads the address that follows it") {
+        memory.jmp(fake_function);
+        const uint8_t expected[] = {0x51, 0x00, 0x00, 0x58, 0x20, 0x02, 0x1F, 0xD6};
+        REQUIRE(memcmp(buffer, expected, sizeof(expected)) == 0);
+        REQUIRE(*reinterpret_cast<uintptr_t*>(buffer + 8) == fake_function);
+    }
+
+    SECTION("CALL counts the distance in instructions") {
+        memory.call(fake_function);
+        REQUIRE(*reinterpret_cast<uint32_t*>(buffer) == (0x94000000 | 200 / 4));
+        REQUIRE_THROWS_AS(memory.call(memory.address + 0x8000000), bb::memory_operation_exception);
+    }
+#else
     SECTION("JMP writes correct opcode and address") {
         memory.jmp(fake_function);
         REQUIRE(buffer[0] == 0x48);
@@ -120,6 +151,7 @@ TEST_CASE("JMP and CALL operations", "[mem]") {
         int32_t rel_address = *reinterpret_cast<int32_t*>(buffer + 1);
         REQUIRE(reinterpret_cast<uintptr_t>(buffer + 5 + rel_address) == fake_function);
     }
+#endif
 }
 TEST_CASE("Search for pattern in memory and returns correct position", "[mem]") {
     memset(buffer, 0, sizeof(buffer));
@@ -264,7 +296,7 @@ TEST_CASE("Dry-run mode disables write helpers", "[mem][dry_run]") {
     REQUIRE(buffer[0] == 0);
     bb::mem::set_dry_run(false);
     bb::mem(reinterpret_cast<void*>(buffer)).ret();
-    REQUIRE(buffer[0] == 0xC3);
+    REQUIRE(buffer[0] == first_return_byte);
 }
 
 TEST_CASE("watch_handle detects writes and stops cleanly", "[mem][watch]") {

@@ -30,7 +30,6 @@ namespace bytebinder {
             : detour_function(detour) {
             function_initializers().push_back([this, ida_pattern]() {
                 this->handle = mem::scan(ida_pattern)
-                    .template get<function_t>()
                     .hook(detour_function, &original_function);
             });
         }

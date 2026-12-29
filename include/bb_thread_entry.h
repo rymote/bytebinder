@@ -13,8 +13,10 @@
 
 namespace bytebinder {
     /// @brief One thread of a process, identified by its OS thread id. On macOS
-    ///        the id is the thread's Mach port value, which is stable only for
-    ///        the lifetime of the enumerating task's reference.
+    ///        on Apple silicon that is the system-wide number that Activity
+    ///        Monitor and lldb show. On macOS on Intel it is the thread's Mach
+    ///        port value, which is stable only for the lifetime of the
+    ///        enumerating task's reference.
     struct BYTEBINDER_API thread_entry {
         uint64_t thread_id = 0;
     };

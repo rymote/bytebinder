@@ -31,12 +31,25 @@
 #include <array>
 
 #include <asmjit/core/jitruntime.h>
-#include <asmjit/x86/x86assembler.h>
-#include <polyhook2/Detour/ADetour.hpp>
-#include <polyhook2/Detour/x86Detour.hpp>
-#include <polyhook2/Detour/x64Detour.hpp>
-
-using namespace asmjit::x86;
+#if defined(__aarch64__) && !defined(_WIN32)
+    #if defined(__clang__)
+        #pragma clang diagnostic push
+        #pragma clang diagnostic ignored "-Wdeprecated-anon-enum-enum-conversion"
+    #else
+        #pragma GCC diagnostic push
+        #pragma GCC diagnostic ignored "-Wdeprecated-enum-enum-conversion"
+    #endif
+    #include <asmjit/a64.h>
+    #if defined(__clang__)
+        #pragma clang diagnostic pop
+    #else
+        #pragma GCC diagnostic pop
+    #endif
+    using namespace asmjit::a64;
+#else
+    #include <asmjit/x86/x86assembler.h>
+    using namespace asmjit::x86;
+#endif
 
 namespace bytebinder {
     class mem;
@@ -239,7 +252,7 @@ namespace bytebinder {
         /**
          * @brief Replaces a specified number of bytes at the current memory address with NOP (no operation) instructions, effectively "nopping out" those bytes.
          *
-         * @param size The number of bytes to replace with NOP instructions.
+         * @param size The number of bytes to replace with NOP instructions. On arm64 it has to be a multiple of 4.
          */
         void nop(size_t size) const;
 
@@ -250,6 +263,7 @@ namespace bytebinder {
 
         /**
          * @brief Writes a jump instruction at the current memory address to a specified function.
+         *        Takes 12 bytes on x86_64, 7 on x86 and 16 on arm64, where it changes x17.
          *
          * @param function The address of the function to jump to.
          * @return A mem object representing the current address after setting the jump.
@@ -258,6 +272,7 @@ namespace bytebinder {
 
         /**
          * @brief Writes a call instruction at the current memory address to a specified function.
+         *        On arm64 the function has to be within 128 MiB; set_call has no such limit.
          *
          * @param function The address of the function to call.
          */
@@ -276,6 +291,12 @@ namespace bytebinder {
          * @param detourFunction The function to detour to.
          * @param originalFunction Optional pointer to store the original function address.
          * @throws memory_operation_exception If the hook could not be enabled.
+         *
+         * When there is a call at this address, only that call is redirected. The returned handle is then empty,
+         * and originalFunction receives the function that was called.
+         *
+         * On Apple silicon a program signed with the hardened runtime also needs the entitlement
+         * com.apple.security.cs.allow-unsigned-executable-memory.
          */
         template<typename T>
         hook_handle hook(T *detour_function, T **original_function = nullptr) {
@@ -284,47 +305,7 @@ namespace bytebinder {
                     "hook requires a local accessor; remote process hooking is not supported.",
                     memory_error_code::INVALID_OPERATION);
             }
-            if (get<uint8_t>() == 0xE8) {
-                if (original_function) {
-                    *original_function = reinterpret_cast<T*>(rip(1).address);
-                }
-                set_call(reinterpret_cast<void *>(detour_function));
-                return hook_handle();
-            }
-
-            try {
-                std::unique_ptr<PLH::Detour> detour;
-
-                if constexpr (sizeof(void*) == 4) {
-                    detour = std::make_unique<PLH::x86Detour>(
-                        address,
-                        reinterpret_cast<uintptr_t>(detour_function),
-                        reinterpret_cast<uintptr_t*>(original_function));
-                } else {
-                    detour = std::make_unique<PLH::x64Detour>(
-                        address,
-                        reinterpret_cast<uintptr_t>(detour_function),
-                        reinterpret_cast<uintptr_t*>(original_function));
-                }
-
-                if (!detour->hook()) {
-                    throw memory_operation_exception("Unable to hook the function.",
-                                                      memory_error_code::HOOK_INSTALLATION_FAILED);
-                }
-
-                PLH::Detour* raw_detour_pointer = detour.get();
-                {
-                    std::lock_guard<std::mutex> guard(mem::global_mutex);
-                    mem::detours.push_back(std::move(detour));
-                }
-                return hook_handle(raw_detour_pointer);
-            } catch (const memory_operation_exception&) {
-                throw;
-            } catch (const std::exception& exception) {
-                throw memory_operation_exception(
-                    "Unable to hook the function: " + std::string(exception.what()),
-                    memory_error_code::HOOK_INSTALLATION_FAILED);
-            }
+            return install_hook(reinterpret_cast<void*>(detour_function), reinterpret_cast<void**>(original_function));
         }
 
         static bool unhook(hook_handle& handle);
@@ -445,6 +426,7 @@ namespace bytebinder {
 
         /**
          * @brief Allocates a block of memory of the specified size on the custom heap.
+         *        On Apple silicon it is not executable until make_executable was called.
          *
          * @param size The size of the memory block to allocate.
          * @return A mem object representing the address of the allocated memory.
@@ -455,6 +437,8 @@ namespace bytebinder {
         /**
          * @brief Allocates @p size bytes of executable memory within ±2 GiB of @p target_address.
          *        Used for trampolines that need to be reachable by a 32-bit relative call/jump.
+         *        On arm64 it is within 128 MiB, the reach of a call there. On Apple silicon it is not
+         *        executable until make_executable was called.
          *
          * @throws memory_operation_exception if no suitable region is available.
          */
@@ -562,8 +546,9 @@ namespace bytebinder {
             return 0;
         }
 
+        hook_handle install_hook(void* detour_function, void** original_function);
+
         static std::atomic_bool dry_run_mode;
-        static std::vector<std::unique_ptr<PLH::Detour>> detours;
         static std::mutex global_mutex;
     };
 }

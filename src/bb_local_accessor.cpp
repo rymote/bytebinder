@@ -19,6 +19,9 @@
 #elif defined(__APPLE__)
     #include "bb_darwin.h"
 #endif
+#if defined(__aarch64__) && !defined(_WIN32)
+    #include "bb_code_patcher.h"
+#endif
 
 namespace bytebinder {
     namespace {
@@ -135,6 +138,12 @@ namespace bytebinder {
             return 0;
         }
         const int original = read_protection(address);
+#if defined(__aarch64__) && !defined(_WIN32)
+        if ((original & protection::execute) != 0) {
+            arm64::patch_code(address, {static_cast<const uint8_t*>(source), size});
+            return size;
+        }
+#endif
         const int needed = original | protection::read | protection::write;
         if ((original & protection::write) == 0) {
             set_protection(address, size, needed);

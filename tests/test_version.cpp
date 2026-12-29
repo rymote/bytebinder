@@ -12,5 +12,5 @@ TEST_CASE("bytebinder_version matches the CMake project version", "[meta]") {
 
 TEST_CASE("bytebinder_abi_revision matches the expected revision", "[meta]") {
     // Bump together with kAbiRevision in src/bb_version.cpp.
-    REQUIRE(bytebinder_abi_revision() == 2u);
+    REQUIRE(bytebinder_abi_revision() == 3u);
 }

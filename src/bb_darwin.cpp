@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <thread>
 
 namespace bytebinder::darwin {
@@ -398,36 +399,38 @@ namespace bytebinder::darwin {
                 && symbol.n_value != 0;
         };
 
-        // Shared-cache images point into one large string pool, so read only
-        // the slice this image's symbols reference.
-        uint32_t lowest_string_offset = std::numeric_limits<uint32_t>::max();
-        uint32_t highest_string_offset = 0;
-        for (const auto& symbol : symbols) {
-            if (!is_defined_symbol(symbol)) continue;
-            lowest_string_offset = std::min(lowest_string_offset, symbol.n_un.n_strx);
-            highest_string_offset = std::max(highest_string_offset, symbol.n_un.n_strx);
-        }
-        if (lowest_string_offset > highest_string_offset) return;
-        if (lowest_string_offset >= symbol_table_command->strsize) return;
-
+        // Shared-cache images point into one string pool of several hundred
+        // megabytes, so read only the parts this image's symbols reference.
         constexpr uint32_t maximum_name_length = 1024;
-        const uint32_t slice_end = std::min<uint32_t>(
-            symbol_table_command->strsize,
-            highest_string_offset + std::min<uint32_t>(maximum_name_length,
-                                                       symbol_table_command->strsize - highest_string_offset));
-        std::vector<char> strings(slice_end - lowest_string_offset);
-        const size_t string_bytes = target_accessor.read(
-            linkedit_base + symbol_table_command->stroff + lowest_string_offset,
-            strings.data(), strings.size());
-        if (string_bytes == 0) return;
-        strings.resize(string_bytes);
+        constexpr uint32_t largest_unused_gap = 64 * 1024;
+        const uint32_t pool_size = symbol_table_command->strsize;
+        std::vector<uint32_t> name_offsets;
+        for (const auto& symbol : symbols) {
+            if (is_defined_symbol(symbol) && symbol.n_un.n_strx < pool_size) name_offsets.push_back(symbol.n_un.n_strx);
+        }
+        std::sort(name_offsets.begin(), name_offsets.end());
+
+        std::map<uint32_t, std::vector<char>> name_groups;
+        for (size_t index = 0; index < name_offsets.size();) {
+            const uint32_t group_start = name_offsets[index];
+            uint32_t last_offset = group_start;
+            while (index < name_offsets.size() && name_offsets[index] - last_offset <= largest_unused_gap) {
+                last_offset = name_offsets[index++];
+            }
+            std::vector<char> names(last_offset - group_start + std::min(maximum_name_length, pool_size - last_offset));
+            names.resize(target_accessor.read(linkedit_base + symbol_table_command->stroff + group_start, names.data(), names.size()));
+            name_groups.emplace(group_start, std::move(names));
+        }
 
         for (const auto& symbol : symbols) {
             if (!is_defined_symbol(symbol)) continue;
-            const uint32_t relative_offset = symbol.n_un.n_strx - lowest_string_offset;
-            if (relative_offset >= strings.size()) continue;
-            const char* name_start = strings.data() + relative_offset;
-            const size_t remaining = strings.size() - relative_offset;
+            const auto next_group = name_groups.upper_bound(symbol.n_un.n_strx);
+            if (next_group == name_groups.begin()) continue;
+            const auto& [group_start, names] = *std::prev(next_group);
+            const uint32_t relative_offset = symbol.n_un.n_strx - group_start;
+            if (relative_offset >= names.size()) continue;
+            const char* name_start = names.data() + relative_offset;
+            const size_t remaining = names.size() - relative_offset;
             const void* terminator = std::memchr(name_start, '\0', remaining);
             if (terminator == nullptr) continue;
             std::string_view name(name_start, static_cast<const char*>(terminator) - name_start);

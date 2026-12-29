@@ -43,19 +43,67 @@ if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 endif()
 
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/deps/polyhook)
+set(BYTEBINDER_IS_APPLE_SILICON OFF)
+if(APPLE)
+    set(BYTEBINDER_ARCHITECTURES ${CMAKE_OSX_ARCHITECTURES})
+    if(NOT BYTEBINDER_ARCHITECTURES)
+        set(BYTEBINDER_ARCHITECTURES ${CMAKE_SYSTEM_PROCESSOR})
+    endif()
+    list(LENGTH BYTEBINDER_ARCHITECTURES BYTEBINDER_ARCHITECTURE_COUNT)
+    if(BYTEBINDER_ARCHITECTURE_COUNT GREATER 1)
+        message(FATAL_ERROR "bytebinder builds for one architecture at a time. Set CMAKE_OSX_ARCHITECTURES to arm64 or x86_64.")
+    endif()
+    if(BYTEBINDER_ARCHITECTURES STREQUAL "arm64")
+        set(BYTEBINDER_IS_APPLE_SILICON ON)
+    endif()
+endif()
+
+set(BYTEBINDER_HAS_NATIVE_HOOKS ${BYTEBINDER_IS_APPLE_SILICON})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(BYTEBINDER_HAS_NATIVE_HOOKS ON)
+endif()
+
+set(BYTEBINDER_POLYHOOK_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/deps/polyhook)
+if(BYTEBINDER_HAS_NATIVE_HOOKS)
+    # PolyHook only supports x86. bytebinder has its own hooks on arm64 and only
+    # needs the assembler and disassembler that come with PolyHook.
+    set(ASMJIT_STATIC ON CACHE BOOL "" FORCE)
+    set(ASMTK_STATIC ON CACHE BOOL "" FORCE)
+    set(ASMJIT_DIR ${BYTEBINDER_POLYHOOK_DIRECTORY}/asmjit CACHE PATH "" FORCE)
+    set(ZYDIS_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+    set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(ZYDIS_BUILD_DOXYGEN OFF CACHE BOOL "" FORCE)
+    add_subdirectory(${BYTEBINDER_POLYHOOK_DIRECTORY}/asmtk)
+    add_subdirectory(${BYTEBINDER_POLYHOOK_DIRECTORY}/zydis/dependencies/zycore)
+    add_subdirectory(${BYTEBINDER_POLYHOOK_DIRECTORY}/zydis)
+else()
+    add_subdirectory(${BYTEBINDER_POLYHOOK_DIRECTORY})
+endif()
 
 # Workaround: PolyHook 8cd6cb4 forgot #include <iterator> in x64Detour.cpp;
 # inject it via the compiler so we don't have to patch the submodule.
-if(NOT MSVC)
-    target_compile_options(PolyHook_2 PRIVATE -include iterator)
+if(TARGET PolyHook_2 AND NOT MSVC)
+    target_compile_options(PolyHook_2 PRIVATE "SHELL:-include iterator")
+endif()
+# Workaround: the macOS part of PolyHook 8cd6cb4 does not compile and could not
+# change code if it did. bytebinder brings its own, again without a patch.
+if(TARGET PolyHook_2 AND APPLE)
+    target_compile_options(PolyHook_2 PRIVATE "SHELL:-include sys/mman.h")
+    get_target_property(BYTEBINDER_POLYHOOK_SOURCES PolyHook_2 SOURCES)
+    list(FILTER BYTEBINDER_POLYHOOK_SOURCES EXCLUDE REGEX "/sources/(Misc|MemAccessor)\\.cpp$")
+    set_target_properties(PolyHook_2 PROPERTIES SOURCES "${BYTEBINDER_POLYHOOK_SOURCES}")
+    target_sources(PolyHook_2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/bb_polyhook_macos.cpp)
+    target_compile_definitions(PolyHook_2 PRIVATE
+        BYTEBINDER_POLYHOOK_MISC_SOURCE="${BYTEBINDER_POLYHOOK_DIRECTORY}/sources/Misc.cpp")
 endif()
 
 set(BYTEBINDER_PUBLIC_HEADERS
     include/bb_api.h
+    include/bb_assembler.h
     include/bb_chain_resolution.h
     include/bb_chain_step.h
     include/bb_code_scan.h
+    include/bb_code_writer.h
     include/bb_cpu_registers.h
     include/bb_debug_event.h
     include/bb_debug_event_kind.h
@@ -69,6 +117,9 @@ set(BYTEBINDER_PUBLIC_HEADERS
     include/bb_init_registry.h
     include/bb_init_system.h
     include/bb_instruction_pattern_element.h
+    include/bb_instruction_set.h
+    include/bb_launch_options.h
+    include/bb_launched_process.h
     include/bb_local_accessor.h
     include/bb_log_level.h
     include/bb_log_sink.h
@@ -91,6 +142,7 @@ set(BYTEBINDER_PUBLIC_HEADERS
     include/bb_process.h
     include/bb_process_entry.h
     include/bb_process_enumeration.h
+    include/bb_process_launch.h
     include/bb_region_info.h
     include/bb_remote_accessor.h
     include/bb_scan_compare.h
@@ -106,6 +158,12 @@ set(BYTEBINDER_PUBLIC_HEADERS
     include/bb_symbol_info.h
     include/bb_symbolize_result.h
     include/bb_symbols.h
+    include/bb_text_encoding.h
+    include/bb_text_match.h
+    include/bb_text_search.h
+    include/bb_text_search_options.h
+    include/bb_text_search_progress.h
+    include/bb_text_search_result.h
     include/bb_thread_entry.h
     include/bb_thread_enumeration.h
     include/bb_typed_scan.h
@@ -124,27 +182,46 @@ set(BYTEBINDER_PUBLIC_HEADERS
 )
 
 set(BYTEBINDER_SOURCES
+    src/bb_arm64_detour.cpp
+    src/bb_arm64_instruction_relocator.cpp
+    src/bb_arm64_statement_encoder.cpp
+    src/bb_assembler.cpp
+    src/bb_code_patcher_linux.cpp
+    src/bb_code_patcher_macos.cpp
     src/bb_code_scan.cpp
+    src/bb_code_writer.cpp
     src/bb_darwin.cpp
     src/bb_debugger.cpp
     src/bb_disasm.cpp
     src/bb_dump.cpp
+    src/bb_function_detour.cpp
     src/bb_heuristics.cpp
     src/bb_hook_handle.cpp
+    src/bb_hook_slot_allocator.cpp
+    src/bb_linux_arm64_debug_slots.cpp
     src/bb_local_accessor.cpp
     src/bb_log_sink.cpp
+    src/bb_mach_arm64_debugger.cpp
+    src/bb_mach_task.cpp
+    src/bb_mach_thread.cpp
     src/bb_mem.cpp
     src/bb_memory_operation_exception.cpp
     src/bb_pattern.cpp
+    src/bb_paused_threads_linux.cpp
+    src/bb_paused_threads_macos.cpp
     src/bb_pointer_chain.cpp
     src/bb_pointer_scanner.cpp
+    src/bb_polyhook_detour.cpp
+    src/bb_polyhook_logger.cpp
     src/bb_process.cpp
     src/bb_process_enumeration.cpp
+    src/bb_process_launch.cpp
     src/bb_remote_accessor.cpp
     src/bb_scan_session.cpp
     src/bb_scan_value_type.cpp
     src/bb_scoped_unlock.cpp
     src/bb_symbols.cpp
+    src/bb_text_search.cpp
     src/bb_thread_enumeration.cpp
     src/bb_version.cpp
     src/bb_vmt.cpp
@@ -160,17 +237,31 @@ target_include_directories(bytebinder-objects
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/bytebinder>
     PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/deps/polyhook
-        ${CMAKE_CURRENT_SOURCE_DIR}/deps/polyhook/zydis/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/deps/polyhook/zydis/dependencies/zycore/include
+        ${BYTEBINDER_POLYHOOK_DIRECTORY}
+        ${BYTEBINDER_POLYHOOK_DIRECTORY}/asmjit/src
+        ${BYTEBINDER_POLYHOOK_DIRECTORY}/asmtk/src
+        ${BYTEBINDER_POLYHOOK_DIRECTORY}/zydis/include
+        ${BYTEBINDER_POLYHOOK_DIRECTORY}/zydis/dependencies/zycore/include
 )
 
-target_link_libraries(bytebinder-objects PUBLIC PolyHook_2)
+if(TARGET PolyHook_2)
+    target_link_libraries(bytebinder-objects PUBLIC PolyHook_2)
+endif()
+# An installed PolyHook does not name the libraries it needs, so they are all named here.
+# Installed, they have the names from their own packages, which bytebinderConfig.cmake loads.
+target_link_libraries(bytebinder-objects PUBLIC
+    $<BUILD_INTERFACE:asmtk> $<INSTALL_INTERFACE:asmjit::asmtk>
+    $<BUILD_INTERFACE:asmjit> $<INSTALL_INTERFACE:asmjit::asmjit>
+    $<BUILD_INTERFACE:Zydis> $<INSTALL_INTERFACE:Zydis::Zydis>
+    $<BUILD_INTERFACE:Zycore> $<INSTALL_INTERFACE:Zycore::Zycore>)
 if(WIN32)
     target_link_libraries(bytebinder-objects PUBLIC dbghelp)
 endif()
-target_precompile_headers(bytebinder-objects PUBLIC include/bb_pch.h)
+target_compile_features(bytebinder-objects PUBLIC cxx_std_20)
+target_precompile_headers(bytebinder-objects PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/bb_pch.h>)
 
 target_compile_definitions(bytebinder-objects PRIVATE
     BYTEBINDER_VERSION_STRING="${PROJECT_VERSION}")
@@ -218,14 +309,31 @@ if(BYTEBINDER_BUILT_TARGETS)
     )
 endif()
 
-install(TARGETS ${BYTEBINDER_BUILT_TARGETS} bytebinder-objects PolyHook_2
+set(BYTEBINDER_INSTALLED_TARGETS ${BYTEBINDER_BUILT_TARGETS} bytebinder-objects)
+if(TARGET PolyHook_2)
+    list(APPEND BYTEBINDER_INSTALLED_TARGETS PolyHook_2)
+endif()
+install(TARGETS ${BYTEBINDER_INSTALLED_TARGETS}
     EXPORT bytebinderTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
+if(MSVC AND BYTEBINDER_BUILD_SHARED)
+    install(FILES $<TARGET_PDB_FILE:bytebinder-shared> DESTINATION ${CMAKE_INSTALL_BINDIR} OPTIONAL)
+endif()
 install(FILES ${BYTEBINDER_PUBLIC_HEADERS}
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/bytebinder)
+
+set(BYTEBINDER_LICENSE_DIRECTORY ${CMAKE_INSTALL_DATADIR}/licenses/bytebinder)
+install(FILES LICENSE.md DESTINATION ${BYTEBINDER_LICENSE_DIRECTORY} RENAME bytebinder.md)
+install(FILES ${BYTEBINDER_POLYHOOK_DIRECTORY}/asmjit/LICENSE.md DESTINATION ${BYTEBINDER_LICENSE_DIRECTORY} RENAME asmjit.md)
+install(FILES ${BYTEBINDER_POLYHOOK_DIRECTORY}/asmtk/LICENSE.md DESTINATION ${BYTEBINDER_LICENSE_DIRECTORY} RENAME asmtk.md)
+install(FILES ${BYTEBINDER_POLYHOOK_DIRECTORY}/zydis/LICENSE DESTINATION ${BYTEBINDER_LICENSE_DIRECTORY} RENAME Zydis.txt)
+install(FILES ${BYTEBINDER_POLYHOOK_DIRECTORY}/zydis/dependencies/zycore/LICENSE DESTINATION ${BYTEBINDER_LICENSE_DIRECTORY} RENAME Zycore.txt)
+if(TARGET PolyHook_2)
+    install(FILES ${BYTEBINDER_POLYHOOK_DIRECTORY}/LICENSE DESTINATION ${BYTEBINDER_LICENSE_DIRECTORY} RENAME PolyHook.txt)
+endif()
 
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/bytebinderConfigVersion.cmake
@@ -233,8 +341,7 @@ write_basic_package_version_file(
     COMPATIBILITY SameMajorVersion
 )
 
-file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/bytebinderConfig.cmake
-"include(\"\${CMAKE_CURRENT_LIST_DIR}/bytebinderTargets.cmake\")\n")
+configure_file(bytebinderConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/bytebinderConfig.cmake COPYONLY)
 
 install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/bytebinderConfig.cmake
@@ -269,9 +376,17 @@ if(BYTEBINDER_BUILD_TESTS)
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib
     )
 
+    if(BYTEBINDER_IS_APPLE_SILICON)
+        # The debugger tests are skipped unless the program may debug its children.
+        add_custom_command(TARGET bytebinder-tests POST_BUILD
+            COMMAND codesign --force --sign - --entitlements
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_entitlements.plist $<TARGET_FILE:bytebinder-tests>
+            VERBATIM)
+    endif()
+
     include(CTest)
     include(Catch)
-    catch_discover_tests(bytebinder-tests)
+    catch_discover_tests(bytebinder-tests PROPERTIES SKIP_RETURN_CODE 4)
 endif()
 
 if(BYTEBINDER_BUILD_USAGE_EXAMPLES)

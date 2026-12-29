@@ -1,0 +1,20 @@
+# The libraries bytebinder needs come with it, in this same package.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    include(CMakeFindDependencyMacro)
+    find_dependency(Threads)
+endif()
+
+foreach(BYTEBINDER_BUNDLED_TARGETS IN ITEMS
+        asmjit::asmjit|asmjit/asmjit-config
+        asmjit::asmtk|asmtk/asmtk-config
+        Zycore::Zycore|zycore/zycore-targets
+        Zydis::Zydis|zydis/zydis-targets)
+    string(REPLACE "|" ";" BYTEBINDER_BUNDLED_TARGETS "${BYTEBINDER_BUNDLED_TARGETS}")
+    list(GET BYTEBINDER_BUNDLED_TARGETS 0 BYTEBINDER_BUNDLED_TARGET)
+    list(GET BYTEBINDER_BUNDLED_TARGETS 1 BYTEBINDER_BUNDLED_FILE)
+    if(NOT TARGET ${BYTEBINDER_BUNDLED_TARGET})
+        include("${CMAKE_CURRENT_LIST_DIR}/../${BYTEBINDER_BUNDLED_FILE}.cmake")
+    endif()
+endforeach()
+
+include("${CMAKE_CURRENT_LIST_DIR}/bytebinderTargets.cmake")

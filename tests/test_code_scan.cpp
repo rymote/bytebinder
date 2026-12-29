@@ -23,6 +23,9 @@ void bytebinder_test_call_marker_helper() {
 }
 
 TEST_CASE("process::find_xrefs locates a call to a known function", "[process][find_xrefs]") {
+#if BYTEBINDER_TEST_ARM64
+    SKIP("The scan reads x86 code, and this program is arm64.");
+#endif
     bytebinder_test_call_marker_helper();
 
     auto current_process = bb::process::current();
@@ -42,6 +45,9 @@ TEST_CASE("process::find_xrefs locates a call to a known function", "[process][f
 
 TEST_CASE("process::find_prologues returns at least one prologue in the test binary",
           "[process][find_prologues]") {
+#if BYTEBINDER_TEST_ARM64
+    SKIP("The scan reads x86 code, and this program is arm64.");
+#endif
     auto current_process = bb::process::current();
     const auto modules = current_process.modules();
     REQUIRE_FALSE(modules.empty());
@@ -51,6 +57,9 @@ TEST_CASE("process::find_prologues returns at least one prologue in the test bin
 
 TEST_CASE("process::find_instruction_pattern matches a simple template",
           "[process][find_instruction_pattern]") {
+#if BYTEBINDER_TEST_ARM64
+    SKIP("The scan reads x86 code, and this program is arm64.");
+#endif
     auto current_process = bb::process::current();
     std::vector<bb::instruction_pattern_element> pattern;
     pattern.push_back({"push", std::nullopt});
@@ -275,6 +284,9 @@ TEST_CASE("process::find_prologues rejects code that only resembles a start",
 
 TEST_CASE("process::find_functions lists a real function in this binary",
           "[process][find_functions]") {
+#if BYTEBINDER_HAS_ASAN
+    SKIP("The scan reads the whole program, including the guards AddressSanitizer puts between variables.");
+#endif
     auto current_process = bb::process::current();
     const auto modules = current_process.modules();
     REQUIRE_FALSE(modules.empty());

@@ -10,6 +10,7 @@
 #include "bb_api.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace bytebinder {
@@ -23,14 +24,21 @@ namespace bytebinder {
      * @note general_registers holds the architecture's general-purpose integer
      *       registers in encoding order, which differs per architecture:
      *       - x86_64: RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8..R15.
-     *       - aarch64: X0..X15 (the first sixteen of X0..X30).
+     *       - aarch64: X0..X30. X29 repeats frame_pointer and X30 is the link
+     *         register. When writing, the entries here are the ones that count.
      *       - arm (32-bit): R0..R15, zero-extended.
      *       Fields past the architecture's register count are left zero.
      */
     struct BYTEBINDER_API cpu_registers {
+    #if defined(__aarch64__) || defined(_M_ARM64)
+        static constexpr size_t general_register_count = 31;
+    #else
+        static constexpr size_t general_register_count = 16;
+    #endif
+
         uint64_t instruction_pointer = 0;
         uint64_t stack_pointer = 0;
         uint64_t frame_pointer = 0;
-        std::array<uint64_t, 16> general_registers{};
+        std::array<uint64_t, general_register_count> general_registers{};
     };
 }

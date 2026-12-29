@@ -11,6 +11,8 @@
 
 #if defined(_WIN32)
     #include <windows.h>
+#elif defined(__APPLE__) && defined(__aarch64__)
+    #include "bb_mach_arm64_debugger.h"
 #elif defined(__APPLE__)
     #include <mach/mach.h>
     #include <mach/mach_port.h>
@@ -35,6 +37,9 @@
         #include <elf.h>
         #include <sys/uio.h>
         #include <linux/ptrace.h>
+    #endif
+    #if defined(__aarch64__)
+        #include "bb_linux_arm64_debug_slots.h"
     #endif
 #endif
 
@@ -284,6 +289,75 @@ namespace bytebinder {
         const DWORD status = handled ? DBG_CONTINUE : DBG_EXCEPTION_NOT_HANDLED;
         return ContinueDebugEvent(static_cast<DWORD>(bound_process_id),
                                   static_cast<DWORD>(event.thread_id), status) != 0;
+    }
+
+#elif defined(__APPLE__) && defined(__aarch64__)
+    debugger::debugger(uint32_t process_id)
+        : bound_process_id(process_id), implementation(std::make_unique<darwin::mach_arm64_debugger>(process_id)) {}
+    debugger::~debugger() = default;
+
+    std::vector<thread_entry> debugger::threads() const {
+        return implementation->threads();
+    }
+
+    bool debugger::suspend_thread(uint64_t thread_id) {
+        return implementation->suspend_thread(thread_id);
+    }
+
+    bool debugger::resume_thread(uint64_t thread_id) {
+        return implementation->resume_thread(thread_id);
+    }
+
+    std::set<uint64_t> debugger::suspend_threads_except(const std::set<uint64_t>& skipped) {
+        return implementation->suspend_threads_except(skipped);
+    }
+
+    void debugger::resume_threads(const std::set<uint64_t>& thread_ids) {
+        implementation->resume_threads(thread_ids);
+    }
+
+    std::optional<cpu_registers> debugger::read_registers(uint64_t thread_id) {
+        return implementation->read_registers(thread_id);
+    }
+
+    bool debugger::write_registers(uint64_t thread_id, const cpu_registers& registers) {
+        return implementation->write_registers(thread_id, registers);
+    }
+
+    bool debugger::set_watchpoint(uint64_t thread_id, int slot, const watchpoint& point) {
+        return implementation->set_watchpoint(thread_id, slot, point);
+    }
+
+    bool debugger::clear_watchpoint(uint64_t thread_id, int slot) {
+        return implementation->clear_watchpoint(thread_id, slot);
+    }
+
+    bool debugger::attach() {
+        return implementation->attach();
+    }
+
+    bool debugger::detach() {
+        return implementation->detach();
+    }
+
+    std::optional<debug_event> debugger::wait_for_event(int timeout_milliseconds) {
+        return implementation->wait_for_event(timeout_milliseconds);
+    }
+
+    bool debugger::continue_event(const debug_event& event, bool handled) {
+        return implementation->continue_event(event, handled);
+    }
+
+    bool debugger::continue_at_breakpoint(const debug_event& event) {
+        return implementation->continue_at_breakpoint(event);
+    }
+
+    bool debugger::step_thread(uint64_t thread_id) {
+        return implementation->step_thread(thread_id);
+    }
+
+    bool debugger::step_suspended_thread(uint64_t thread_id) {
+        return implementation->step_suspended_thread(thread_id);
     }
 
 #elif defined(__APPLE__)
@@ -669,6 +743,19 @@ namespace bytebinder {
         raw.r14 = registers.general_registers[14];
         raw.r15 = registers.general_registers[15];
         return ptrace_call(PTRACE_SETREGS, static_cast<pid_t>(thread_id), nullptr, &raw) >= 0;
+    #elif defined(__aarch64__)
+        user_pt_regs raw{};
+        struct iovec io_vector { &raw, sizeof(raw) };
+        if (ptrace_call(PTRACE_GETREGSET, static_cast<pid_t>(thread_id), NT_PRSTATUS, &io_vector) < 0) {
+            return false;
+        }
+        for (size_t register_index = 0; register_index < registers.general_registers.size(); ++register_index) {
+            raw.regs[register_index] = registers.general_registers[register_index];
+        }
+        raw.regs[29] = registers.frame_pointer;
+        raw.sp = registers.stack_pointer;
+        raw.pc = registers.instruction_pointer;
+        return ptrace_call(PTRACE_SETREGSET, static_cast<pid_t>(thread_id), NT_PRSTATUS, &io_vector) >= 0;
     #else
         (void)thread_id;
         (void)registers;
@@ -703,6 +790,8 @@ namespace bytebinder {
             return false;
         }
         return true;
+    #elif defined(__aarch64__)
+        return linux_arm64_debug_slots(static_cast<pid_t>(thread_id)).set(slot, point);
     #else
         (void)thread_id;
         (void)slot;
@@ -728,6 +817,8 @@ namespace bytebinder {
             static_cast<uint64_t>(current_control), slot);
         return ptrace_call(PTRACE_POKEUSER, pid, reinterpret_cast<void*>(control_offset),
                            reinterpret_cast<void*>(static_cast<uintptr_t>(control))) >= 0;
+    #elif defined(__aarch64__)
+        return linux_arm64_debug_slots(static_cast<pid_t>(thread_id)).clear(slot);
     #else
         (void)thread_id;
         (void)slot;
@@ -750,6 +841,11 @@ namespace bytebinder {
 
     bool debugger::detach() {
         if (!debugging_active) return true;
+        // A watchpoint that stays behind would end the process, with no debugger there to take its trap.
+        for (int slot = 0; slot < watchpoint_slot_count(); ++slot) clear_watchpoint(bound_process_id, slot);
+    #if defined(__aarch64__)
+        interrupting_wait_status.reset();
+    #endif
         const bool ok = ptrace_call(PTRACE_DETACH, static_cast<pid_t>(bound_process_id),
                                     nullptr, nullptr) >= 0;
         debugging_active = false;
@@ -762,6 +858,13 @@ namespace bytebinder {
         const pid_t pid = static_cast<pid_t>(bound_process_id);
         int wait_status = 0;
         pid_t result = 0;
+    #if defined(__aarch64__)
+        if (interrupting_wait_status.has_value()) {
+            result = pid;
+            wait_status = *interrupting_wait_status;
+            interrupting_wait_status.reset();
+        } else
+    #endif
         if (timeout_milliseconds < 0) {
             result = waitpid(pid, &wait_status, __WALL);
         } else {
@@ -817,6 +920,29 @@ namespace bytebinder {
             } else {
                 event.kind = debug_event_kind::exception;
             }
+        #elif defined(__aarch64__)
+            const std::optional<cpu_registers> registers = read_registers(static_cast<uint64_t>(result));
+            if (registers.has_value()) event.registers = *registers;
+
+            event.kind = debug_event_kind::exception;
+            if (signal_number == SIGTRAP) {
+                event.kind = debug_event_kind::breakpoint_hit;
+                event.exception_address = event.registers.instruction_pointer;
+
+                siginfo_t information{};
+                const bool is_hardware_trap = ptrace_call(PTRACE_GETSIGINFO, result, nullptr, &information) >= 0
+                    && information.si_code == TRAP_HWBKPT;
+                if (is_hardware_trap) {
+                    const linux_arm64_debug_slots slots(result);
+                    event.watchpoint_slot = slots.execute_slot_for(event.registers.instruction_pointer);
+                    if (event.watchpoint_slot < 0) {
+                        event.watchpoint_slot = slots.data_slot_for(reinterpret_cast<uintptr_t>(information.si_addr));
+                        // The trap comes before the access. The caller expects it to be done.
+                        if (event.watchpoint_slot >= 0) interrupting_wait_status = slots.step_over();
+                    }
+                    if (event.watchpoint_slot >= 0) event.kind = debug_event_kind::watchpoint_hit;
+                }
+            }
         #else
             event.kind = debug_event_kind::exception;
         #endif
@@ -837,6 +963,16 @@ namespace bytebinder {
         const unsigned long status_offset = debug_register_base + 6 * sizeof(unsigned long);
         ptrace_call(PTRACE_POKEUSER, target, reinterpret_cast<void*>(status_offset),
                     reinterpret_cast<void*>(static_cast<uintptr_t>(0)));
+    #elif defined(__aarch64__)
+        if (!interrupting_wait_status.has_value() && event.kind == debug_event_kind::watchpoint_hit) {
+            const linux_arm64_debug_slots slots(target);
+            const auto registers = read_registers(event.thread_id);
+            if (registers.has_value() && slots.execute_slot_for(registers->instruction_pointer) >= 0) {
+                interrupting_wait_status = slots.step_over();
+            }
+        }
+        // The thread already stopped for something else, which wait_for_event reports next.
+        if (interrupting_wait_status.has_value()) return true;
     #endif
         const int signal_number = handled ? 0 : static_cast<int>(event.native_exception_code);
         return ptrace_call(PTRACE_CONT, target, nullptr,
@@ -844,7 +980,29 @@ namespace bytebinder {
     }
 #endif
 
+#if !defined(__APPLE__) || !defined(__aarch64__)
     std::vector<thread_entry> debugger::threads() const {
         return list_threads(bound_process_id);
     }
+
+    std::set<uint64_t> debugger::suspend_threads_except(const std::set<uint64_t>& skipped) {
+        std::set<uint64_t> suspended;
+        for (const auto& thread : threads()) {
+            if (skipped.count(thread.thread_id) == 0 && suspend_thread(thread.thread_id)) {
+                suspended.insert(thread.thread_id);
+            }
+        }
+        return suspended;
+    }
+
+    void debugger::resume_threads(const std::set<uint64_t>& thread_ids) {
+        for (const auto thread_id : thread_ids) {
+            resume_thread(thread_id);
+        }
+    }
+
+    bool debugger::continue_at_breakpoint(const debug_event&) { return false; }
+    bool debugger::step_thread(uint64_t) { return false; }
+    bool debugger::step_suspended_thread(uint64_t) { return false; }
+#endif
 }

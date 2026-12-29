@@ -33,7 +33,21 @@
 #  define BYTEBINDER_HAS_ASAN 0
 #endif
 
-extern uint8_t buffer[1024];
+#if !defined(NOINLINE)
+#  if defined(_MSC_VER)
+#    define NOINLINE __declspec(noinline)
+#  else
+#    define NOINLINE __attribute__((noinline))
+#  endif
+#endif
+
+#if defined(__aarch64__) && !defined(_WIN32)
+#  define BYTEBINDER_TEST_ARM64 1
+#else
+#  define BYTEBINDER_TEST_ARM64 0
+#endif
+
+alignas(16) extern uint8_t buffer[1024];
 
 // Defined in test_support.cpp, a separate translation unit from every caller,
 // so the optimizer can never inline or fold calls to it: find_xrefs needs a

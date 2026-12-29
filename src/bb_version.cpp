@@ -20,7 +20,11 @@ namespace {
     //             vtable_candidate, string_table_run, memory_dump_options,
     //             memory_dump_result, chain_step, chain_resolution) and the
     //             new process member functions that use them.
-    constexpr uint32_t kAbiRevision = 2;
+    // Revision 3: assemble, write_code, find_text and launch_process with the
+    //             option and result types they use. debugger gained stepping and
+    //             macOS arm64 support, and cpu_registers holds X0..X30 on arm64.
+    //             The headers no longer include PolyHook.
+    constexpr uint32_t kAbiRevision = 3;
 }
 
 extern "C" const char* bytebinder_version(void) {

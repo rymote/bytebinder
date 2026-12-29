@@ -10,6 +10,9 @@
 #if defined(_WIN32)
     #include <windows.h>
     #include <tlhelp32.h>
+#elif defined(__APPLE__) && defined(__aarch64__)
+    #include "bb_mach_task.h"
+    #include <unistd.h>
 #elif defined(__APPLE__)
     #include <mach/mach.h>
     #include <unistd.h>
@@ -42,6 +45,13 @@ namespace bytebinder {
             } while (Thread32Next(snapshot, &thread_record));
         }
         CloseHandle(snapshot);
+
+#elif defined(__APPLE__) && defined(__aarch64__)
+        if (const auto available = darwin::mach_task(process_id).threads()) {
+            for (const auto& thread : *available) {
+                threads.push_back({thread.identifier()});
+            }
+        }
 
 #elif defined(__APPLE__)
         task_t task = MACH_PORT_NULL;

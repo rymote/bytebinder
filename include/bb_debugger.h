@@ -24,10 +24,20 @@
  *    The event loop attaches to the process and drives it with ptrace cont/wait.
  *    The caller must be permitted to trace the target (same user and a
  *    permissive ptrace_scope, or root).
- *  - macOS: a thread is addressed by its Mach port; suspend, register access, and
- *    watchpoint arming need the task port that task_for_pid returns, which
+ *  - macOS: everything needs the task port that task_for_pid returns, which
  *    requires root or the debugger entitlement for a foreign process. The event
- *    loop, which rides on Mach exception ports, is not yet implemented there.
+ *    loop rides on Mach exception ports and the target keeps running after
+ *    attach. On Intel a thread is addressed by its Mach port, on Apple silicon
+ *    by its system-wide number.
+ *
+ * arm64 on macOS, compared with x86:
+ *  - The processor traps before a watched access. The debugger runs the
+ *    instruction before it reports the hit, so the memory holds the new value
+ *    while the event's registers still point at the exact instruction.
+ *  - The instruction pointer stays on a software breakpoint, so a breakpoint of
+ *    the caller's own is released with continue_at_breakpoint or step_thread.
+ *  - New threads and the target's exit are found by looking ten times a second,
+ *    and thread_created is the moment to arm a new thread's watchpoints.
  */
 
 #include "bb_api.h"
@@ -37,10 +47,18 @@
 #include "bb_watchpoint.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <set>
 #include <vector>
 
 namespace bytebinder {
+#if defined(__APPLE__) && defined(__aarch64__)
+    namespace darwin {
+        class mach_arm64_debugger;
+    }
+#endif
+
     /**
      * @brief Debug control bound to one process. Not thread safe: a debugger
      *        holds per-thread OS state (handles, ptrace attachment), so drive one
@@ -75,6 +93,13 @@ namespace bytebinder {
         /// @brief Reverses a suspend_thread on @p thread_id.
         bool resume_thread(uint64_t thread_id);
 
+        /// @brief Suspends every thread whose id is not in @p skipped, and
+        ///        returns the ids of those it suspended.
+        std::set<uint64_t> suspend_threads_except(const std::set<uint64_t>& skipped);
+
+        /// @brief Reverses one suspend of each thread in @p thread_ids.
+        void resume_threads(const std::set<uint64_t>& thread_ids);
+
         /**
          * @brief Reads @p thread_id's integer registers. On Linux the thread must
          *        be suspended first. Returns nullopt on failure.
@@ -89,7 +114,7 @@ namespace bytebinder {
         bool write_registers(uint64_t thread_id, const cpu_registers& registers);
 
         /// @brief The number of hardware watchpoint slots a thread has (four on
-        ///        x86 and x86_64).
+        ///        x86, x86_64 and arm64).
         [[nodiscard]] static constexpr int watchpoint_slot_count() noexcept { return 4; }
 
         /**
@@ -97,8 +122,8 @@ namespace bytebinder {
          *        @p point. Replaces whatever that slot held. On Linux the thread
          *        must be suspended first. Returns false if the slot is out of
          *        range, the watchpoint is malformed, the architecture has no
-         *        hardware watchpoints (only x86 and x86_64 are supported), or the
-         *        thread cannot be controlled.
+         *        supported watchpoints (x86, x86_64 and arm64 have them),
+         *        or the thread cannot be controlled.
          *
          * @note The hardware delivers the trap as a debug exception to the
          *       process that owns the thread; catching that exception and
@@ -119,8 +144,9 @@ namespace bytebinder {
          *        arranges for the target to keep running when the debugger
          *        detaches; on Linux it ptrace-attaches to the process and leaves
          *        it stopped so watchpoints can be armed before the first continue.
-         *        Returns false on failure or if already attached. Not implemented
-         *        on macOS.
+         *        On macOS it takes over the process's breakpoint exceptions and
+         *        leaves it running. Returns false on failure or if already
+         *        attached.
          */
         bool attach();
 
@@ -148,11 +174,37 @@ namespace bytebinder {
          */
         bool continue_event(const debug_event& event, bool handled);
 
+        /**
+         * @brief Resumes the target after a breakpoint_hit on a software
+         *        breakpoint the caller wrote, with the instruction at that address
+         *        still to run. The thread hits it again if it is still there.
+         *        Only macOS on arm64 implements this and the two step functions;
+         *        elsewhere they return false.
+         */
+        bool continue_at_breakpoint(const debug_event& event);
+
+        /// @brief Makes @p thread_id, stopped by the current event, run a single
+        ///        instruction after continue_event and then report single_step.
+        bool step_thread(uint64_t thread_id);
+
+        /// @brief The same for a thread that suspend_thread stopped. It steps once
+        ///        it is resumed. Requires attach.
+        bool step_suspended_thread(uint64_t thread_id);
+
     private:
         uint32_t bound_process_id = 0;
-        bool debugging_active = false;
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && defined(__aarch64__)
+        std::unique_ptr<darwin::mach_arm64_debugger> implementation;
+#else
+        bool debugging_active = false;
+#endif
+
+#if defined(__linux__) && defined(__aarch64__)
+        std::optional<int> interrupting_wait_status;
+#endif
+
+#if defined(__APPLE__) && !defined(__aarch64__)
         unsigned int task_port = 0;
         bool owns_task_port = false;
         unsigned int exception_port = 0;

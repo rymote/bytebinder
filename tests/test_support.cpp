@@ -2,7 +2,7 @@
 
 #include "bb_macros.h"
 
-uint8_t buffer[1024];
+alignas(16) uint8_t buffer[1024];
 
 volatile int bytebinder_test_marker_observable = 0;
 

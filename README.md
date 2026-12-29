@@ -51,14 +51,18 @@
 
 - **In-process and out-of-process**: same `bb::mem` API drives the calling process or a remote PID via `bb::process::attach(pid)`.
 - **Memory address handling**: fluent offset math, RIP-relative arithmetic, typed accessor-aware reads and writes (`read<T>`, `write<T>`, `read_bytes`, `write_bytes`).
-- **Hooking and patching**: PolyHook 2.0-backed function detours, `nop`/`ret`/`jmp`/`call` primitives, declarative `bb::static_hook` registrations, `bb::vmt` vtable patching.
+- **Hooking and patching**: function detours (PolyHook 2.0 on x86, native on Apple silicon and Linux on arm64), `nop`/`ret`/`jmp`/`call` primitives, declarative `bb::static_hook` registrations, `bb::vmt` vtable patching.
 - **Disassembly**: `mem.disasm(n)` returns Zydis-decoded `bb::instruction`s — works on local and remote memory.
+- **Assembly**: `bb::assemble("mov eax, 1; ret", address)` turns text into machine code for x86, x86_64 and arm64, whatever the host is.
+- **Text search**: `bb::find_text` finds text in UTF-8 and UTF-16 at once, with optional case folding, cancel and progress.
+- **Code writing**: `bb::write_code` changes code that a process may be running, and restores the page protection.
+- **Launching**: `bb::launch_process` starts a program, optionally held before its first instruction; `bb::find_entry_point` says where its own code begins.
 - **Symbol resolution**: `process.resolve_symbol(name)` and `process.symbolize(addr)`: Linux ELF `.dynsym`/`.symtab` parser, Windows DbgHelp, macOS Mach-O `LC_SYMTAB` (including dyld shared cache images).
 - **Memory scanning and pattern matching**: IDA-style signatures with chunked-read scanning for remote targets.
 - **Progressive value scanning**: Cheat Engine-style `scan_session` with first scan (exact/range/unknown), next-scan predicates (changed/unchanged/increased/decreased/by delta), single-level undo, alignment and region/module filters, cancel flag and progress callback.
 - **Reverse pointer scanning**: `pointer_scanner` builds a slot index and finds static-based `pointer_path`s that resolve to a volatile address and survive restarts; emitted paths feed straight into `resolve_chain`/`watch_chain`.
 - **Process and thread enumeration**: `list_processes`/`find_processes_by_name` and `list_threads` across Windows, Linux, and macOS.
-- **Debugger primitives**: `debugger` offers thread suspend/resume, register read/write (`cpu_registers`), hardware watchpoints (`set_watchpoint`/`clear_watchpoint`, up to four slots), and an exception-wait loop (`attach`/`wait_for_event`/`continue_event`) that reports watchpoint hits with the faulting instruction: the core of "find what writes this address".
+- **Debugger primitives**: `debugger` offers thread suspend/resume, register read/write (`cpu_registers`), hardware watchpoints (`set_watchpoint`/`clear_watchpoint`, up to four slots), and an exception-wait loop (`attach`/`wait_for_event`/`continue_event`) that reports watchpoint hits with the faulting instruction: the core of "find what writes this address". Runs on x86/x86_64, on Linux on arm64, and on macOS on Apple silicon, where it can also step single instructions (`step_thread`).
 - **Memory watching**: cancellable polling with RAII handles.
 - **Foreign protection changes**: `ptrace`-injected `mprotect` on Linux x86_64, aarch64, and 32-bit ARM (with multi-thread freeze); `mach_vm_protect` on a `task_for_pid` port on macOS.
 - **Robust error handling**: typed exceptions with `memory_error_code`.
@@ -69,14 +73,17 @@
 |---|---|
 | Windows (MSVC, x64) | supported, exercised in CI |
 | Linux (x86_64) | supported, exercised in CI (Debug + Release, ASan + UBSan) |
-| Linux (aarch64, 32-bit ARM) | code paths cross-compile-checked in CI; runtime tested on real hardware/QEMU only |
-| macOS (x86_64) | supported via Mach VM + dyld accessors; CI job on the `macos-15-intel` runner. Attaching to another process needs root or the `com.apple.security.cs.debugger` entitlement. Apple Silicon only through Rosetta 2, because PolyHook is x86-only. |
+| Linux (arm64) | supported natively, with bytebinder's own hooks instead of PolyHook; CI job on the `ubuntu-24.04-arm` runner. The disassembler and the code scans read x86 only. |
+| Linux (32-bit ARM) | no build: PolyHook has no hooks for it. CI only checks that the part that works on other processes compiles. |
+| macOS (x86_64) | Mach VM + dyld accessors; CI job on the `macos-15-intel` runner. Hooks use PolyHook with bytebinder's own macOS part (`src/bb_polyhook_macos.cpp`), because the bundled one does not compile. A program with the hardened runtime needs `com.apple.security.cs.allow-unsigned-executable-memory` for hooks. Attaching to another process needs root or the `com.apple.security.cs.debugger` entitlement. |
+| macOS (arm64) | supported natively, with bytebinder's own hooks instead of PolyHook; CI job on the `macos-15` runner. Attaching to another process needs root or the `com.apple.security.cs.debugger` entitlement. The disassembler and the code scans read x86 only. |
 
 ## Installation
 
-> **Note**: Function detours rely on PolyHook 2.0 and require a function with
+> **Note**: On x86, function detours rely on PolyHook 2.0 and require a function with
 > enough bytes to safely overwrite the prologue (typically ≥ 14 bytes on x64).
 > Hooking very small leaf functions may fail with `Function too small to hook`.
+> On arm64 one instruction is enough, see [Hooks on arm64](#hooks-on-arm64).
 
 ### Prerequisites
 
@@ -113,6 +120,14 @@ The Catch2 test runner builds as `bytebinder_tests`; run with
 find_package(bytebinder CONFIG REQUIRED)
 target_link_libraries(my_target PRIVATE bytebinder::shared)  # or bytebinder::static
 ```
+
+This works with an installed bytebinder (`cmake --install build --prefix <folder>`) and with a downloaded release zip.
+Unpack the zip, then add its folder to `CMAKE_PREFIX_PATH`. Each zip is complete, with the headers, the libraries
+bytebinder needs, and their licenses. It holds one variant, so link `bytebinder::static` or `bytebinder::shared` as its
+name says. On Windows, also match Debug or Release.
+
+Zip names are `bytebinder-<platform>-<version>-<release|debug>-<static|shared>.zip`, where the platform is `windows`,
+`linux-x64`, `linux-arm64`, `macos-x64` or `macos-arm64`. CI builds and runs a small program with every zip (`tests/package`).
 
 ## Examples
 
@@ -365,12 +380,28 @@ while (auto event = debug_session.wait_for_event(/*timeout_ms=*/5000)) {
 
 `debugger` also exposes `suspend_thread`/`resume_thread` and
 `read_registers`/`write_registers`. Hardware watchpoints and the event loop use
-the CPU debug registers on x86/x86_64; attaching to another process needs the
+the CPU debug registers on x86/x86_64 and on arm64; attaching to another process needs the
 same privileges as any debugger (a parent always qualifies; otherwise
 `yama.ptrace_scope`/`CAP_SYS_PTRACE` on Linux, or root / the debugger
-entitlement on macOS). The macOS event loop (Mach exception ports) is
-compile-verified; the Windows and Linux loops are exercised end-to-end in the
-test suite.
+entitlement on macOS). The event loops for Windows, Linux and macOS on arm64
+are exercised end-to-end in the test suite; the one for macOS on Intel is
+compile-verified. The arm64 tests on macOS debug another process, so the build signs the
+test program with `com.apple.security.cs.debugger` and
+`com.apple.security.get-task-allow`; they are skipped where macOS still refuses.
+
+On macOS on arm64 the debugger can step over a software breakpoint of your own:
+
+```cpp
+const std::vector<uint8_t> breakpoint_code = bb::assemble("brk #0", address, bb::instruction_set::arm64);
+const auto original = target.at(address).read_bytes(breakpoint_code.size());
+bb::write_code(target, address, breakpoint_code);
+
+// On a breakpoint_hit at that address:
+bb::write_code(target, address, original);
+debug_session.step_thread(event->thread_id);
+debug_session.continue_at_breakpoint(*event);
+// The next single_step event is the moment to write breakpoint_code again.
+```
 
 ### Capturing diagnostic logs
 
@@ -454,10 +485,9 @@ the bound accessor and work for both local and remote.
 
 The target must be `ptrace`-attachable: a parent always qualifies; otherwise
 `yama.ptrace_scope` and `CAP_SYS_PTRACE` apply. The x86_64 + multi-thread
-path is exercised end-to-end in CI; aarch64 and arm paths are
-syntax-checked under cross-compilers (`crossbuild-essential-arm64`,
-`crossbuild-essential-armhf`) and need real hardware or a QEMU runner for
-live verification. Reads, writes, region enumeration, and scanning never
+and aarch64 paths are exercised end-to-end in CI; the arm path is only
+syntax-checked under a cross-compiler (`crossbuild-essential-armhf`) and needs
+real hardware or a QEMU runner for live verification. Reads, writes, region enumeration, and scanning never
 need ptrace.
 
 ### Disassembly
@@ -473,6 +503,77 @@ for (const auto& decoded : entry_point.disasm(/*max_instructions=*/8)) {
 Backed by Zydis. Decoder mode is x86_64 on 64-bit hosts, x86 on 32-bit hosts.
 Reads the bytes through the bound accessor, so it works equally for an
 in-process pointer or a `bb::process::attach(pid).at(addr)` remote view.
+
+### Assembling and patching code
+
+```cpp
+auto target = bb::process::attach(target_process_id);
+const auto code = bb::assemble("xor eax, eax; ret", function_address, bb::instruction_set::x86_64);
+bb::write_code(target, function_address, code);
+```
+
+Statements are separated by a line break or a semicolon. x86 uses Intel syntax, arm64 the syntax of
+ARM's manuals. Branch targets are absolute addresses, so the result is only valid at the address given.
+A statement that is not valid throws `ASSEMBLY_FAILED` with a message that names it.
+
+### Finding text
+
+```cpp
+bb::text_search_options options;
+options.matches_case = false;
+options.module_name = "game.exe";
+for (const auto& match : bb::find_text(target, "game over", options).matches) {
+    std::printf("0x%lx\n", match.address);
+}
+```
+
+### Starting a program under control
+
+```cpp
+bb::launch_options options;
+options.executable = "/opt/tools/server";
+options.arguments = {"--port", "8080"};
+options.starts_suspended = true;
+
+const auto launched = bb::launch_process(options);
+auto target = bb::process::attach(launched.process_id);
+const auto entry_point = bb::find_entry_point(target);
+bb::resume_launched(launched);
+```
+
+### Hooks on arm64
+
+On Apple silicon and on Linux on arm64, `mem::hook`, `unhook` and the write helpers have the same interface as on x86.
+What differs:
+
+- **A hook replaces one instruction** with a branch to a small stub nearby. It is swapped in one step, so other
+  threads can keep running the function. Without free memory within 128 MiB, as for most system functions on macOS, the first
+  four instructions become a longer jump. All other threads are then paused for a moment.
+- **Some functions are refused** with a `memory_operation_exception` instead of being broken: a loop that starts with
+  the function's first instruction, and, for the longer jump, functions that are too short, call another function or
+  are branched back into within those four instructions.
+- **Hooks of one function stack** and can be removed in any order.
+- **Instructions take 4 bytes.** `nop` needs a multiple of 4, `jmp` writes 16 bytes and changes `x17`, and `call`
+  reaches 128 MiB. `mem::assemble` takes an `asmjit::a64::Assembler`.
+
+Only on macOS:
+
+- **The hardened runtime needs an entitlement.** A program signed with it can only be hooked from inside with
+  `com.apple.security.cs.allow-unsigned-executable-memory`. Without it `hook` throws, because macOS would end the
+  program.
+- **Memory is never writable and executable at once.** Memory from `mem::alloc` and `mem::alloc_near` becomes
+  executable with `mem::make_executable`. `write`, `nop`, `ret`, `jmp`, `call` and `write_code` can still change it
+  afterwards, and code in general. `scoped_unlock` refuses code.
+
+Only on Linux:
+
+- **Pausing threads uses a signal**, the highest real-time signal that nothing handles. It can end a blocking system
+  call early with `EINTR`. `hook` throws when a thread blocks all signals. Only the longer jump needs this.
+- **Changed pages lose branch target identification.** Programs built with `-mbranch-protection` only allow indirect
+  calls to land on marked instructions, and a hook may replace one. For the longer jump this applies to all code of the
+  module.
+- **Code pages are writable for a moment.** SELinux rules or systemd's `MemoryDenyWriteExecute` that forbid this make
+  `hook` throw.
 
 ### vtable hooking
 
@@ -507,7 +608,8 @@ if (auto symbolized = current_process.symbolize(some_address)) {
 
 On **Linux**, parses each loaded module's ELF `.dynsym` and `.symtab`
 directly from disk (no `libelf` dependency). Stripped binaries only expose
-dynamic symbols. Tables are cached per module path.
+dynamic symbols. Tables are cached per module path. Functions that glibc
+chooses when a program starts, such as `memcpy` on arm64, are not found.
 
 On **Windows**, uses DbgHelp's `SymFromName` / `SymFromAddr`. Non-exported
 symbols require PDB availability for the loaded module. Currently
@@ -553,6 +655,10 @@ The full surface is documented inline in `include/`. The summary below is a navi
 | `bb_dump.h` | `memory_dump_options`, `memory_dump_result`, `dump_memory` |
 | `bb_symbols.h` | `symbol_info`, `symbolize_result` |
 | `bb_disasm.h` | `instruction`, `resolve_rip_relative` |
+| `bb_assembler.h` | `assemble` (+ `bb_instruction_set.h`) |
+| `bb_code_writer.h` | `write_code` |
+| `bb_text_search.h` | `find_text` (+ `bb_text_search_options.h`, `bb_text_search_result.h`, `bb_text_search_progress.h`, `bb_text_match.h`, `bb_text_encoding.h`) |
+| `bb_process_launch.h` | `launch_process`, `resume_launched`, `terminate_process`, `find_entry_point` (+ `bb_launch_options.h`, `bb_launched_process.h`) |
 | `bb_vmt.h` | `vmt`, `vmt_handle` |
 | `bb_scoped_unlock.h` | `scoped_unlock` |
 | `bb_log_sink.h` | `log_level`, `log_sink`, `set_log_sink` |
@@ -606,12 +712,12 @@ Fluent wrapper over a `(uintptr_t address, memory_accessor*)` pair.
 | `read_wstring(max=4096)` | `optional<u16string>` | both | UTF-16, stops at NUL. |
 | `set<T>(value)` / `write<T>(value, offset=0)` | `void` | both | Typed write via accessor. |
 | `write_bytes(span, offset=0)` | `void` | both | |
-| `nop(size)` | `void` | local-only | Replaces bytes with `0x90`. Honors dry-run. |
-| `ret()` | `void` | local-only | Writes a single `0xC3`. Honors dry-run. |
-| `jmp(function)` | `mem` | local-only | E9-relative. |
-| `call(function)` | `void` | local-only | E8-relative. |
-| `set_call(target)` | `void` | local-only | Patches an existing E8 to point at `target`. |
-| `hook<T>(detour, original_out=nullptr)` | `hook_handle` | local-only | PolyHook 2.0 detour, or E8 patch if the byte at this address is 0xE8. |
+| `nop(size)` | `void` | local-only | Fills with no-operation instructions. On arm64 a multiple of 4. Honors dry-run. |
+| `ret()` | `void` | local-only | Writes a return instruction. Honors dry-run. |
+| `jmp(function)` | `mem` | local-only | Absolute jump: 12 bytes on x86_64, 7 on x86, 16 on arm64. |
+| `call(function)` | `void` | local-only | Relative call. On arm64 within 128 MiB. |
+| `set_call(target)` | `void` | local-only | Makes the call at this address go to `target`, at any distance. |
+| `hook<T>(detour, original_out=nullptr)` | `hook_handle` | local-only | Function detour. If there is a call at this address (`E8`, or `bl` on arm64), that call is redirected instead. |
 | `compare(buffer, size)` | `bool` | both | |
 | `find(buffer, size)` | `mem` | both | First occurrence within `mem::storage`. |
 | `dump(out, size)` | `void` | both | Hex dump for debugging. |
