@@ -11,9 +11,12 @@
 
 #if defined(_WIN32)
     #include <windows.h>
+    #include <cstring>
 #elif defined(__APPLE__) && defined(__aarch64__)
     #include "bb_mach_arm64_debugger.h"
 #elif defined(__APPLE__)
+    #include <cstddef>
+    #include <cstring>
     #include <mach/mach.h>
     #include <mach/mach_port.h>
     #include <mach/message.h>
@@ -123,6 +126,37 @@ namespace bytebinder {
         context.R15 = registers.general_registers[15];
 
         const BOOL ok = SetThreadContext(handle, &context);
+        CloseHandle(handle);
+        return ok != 0;
+    }
+
+    std::optional<vector_registers> debugger::read_vector_registers(uint64_t thread_id) {
+        HANDLE handle = open_thread(thread_id, THREAD_GET_CONTEXT);
+        if (handle == nullptr) return std::nullopt;
+
+        CONTEXT context;
+        context.ContextFlags = CONTEXT_FLOATING_POINT;
+        const BOOL ok = GetThreadContext(handle, &context);
+        CloseHandle(handle);
+        if (!ok) return std::nullopt;
+
+        vector_registers registers;
+        static_assert(sizeof(registers.values) == sizeof(context.FltSave.XmmRegisters));
+        std::memcpy(registers.values.data(), context.FltSave.XmmRegisters, sizeof(registers.values));
+        return registers;
+    }
+
+    bool debugger::write_vector_registers(uint64_t thread_id, const vector_registers& registers) {
+        HANDLE handle = open_thread(thread_id, THREAD_GET_CONTEXT | THREAD_SET_CONTEXT);
+        if (handle == nullptr) return false;
+
+        CONTEXT context;
+        context.ContextFlags = CONTEXT_FLOATING_POINT;
+        BOOL ok = GetThreadContext(handle, &context);
+        if (ok) {
+            std::memcpy(context.FltSave.XmmRegisters, registers.values.data(), sizeof(registers.values));
+            ok = SetThreadContext(handle, &context);
+        }
         CloseHandle(handle);
         return ok != 0;
     }
@@ -324,6 +358,14 @@ namespace bytebinder {
         return implementation->write_registers(thread_id, registers);
     }
 
+    std::optional<vector_registers> debugger::read_vector_registers(uint64_t thread_id) {
+        return implementation->read_vector_registers(thread_id);
+    }
+
+    bool debugger::write_vector_registers(uint64_t thread_id, const vector_registers& registers) {
+        return implementation->write_vector_registers(thread_id, registers);
+    }
+
     bool debugger::set_watchpoint(uint64_t thread_id, int slot, const watchpoint& point) {
         return implementation->set_watchpoint(thread_id, slot, point);
     }
@@ -441,6 +483,43 @@ namespace bytebinder {
         state.__r15 = registers.general_registers[15];
         return thread_set_state(static_cast<thread_act_t>(thread_id), x86_THREAD_STATE64,
                                 reinterpret_cast<thread_state_t>(&state), x86_THREAD_STATE64_COUNT) == KERN_SUCCESS;
+    #else
+        (void)thread_id;
+        (void)registers;
+        return false;
+    #endif
+    }
+
+    std::optional<vector_registers> debugger::read_vector_registers(uint64_t thread_id) {
+    #if defined(__x86_64__)
+        x86_float_state64_t state{};
+        mach_msg_type_number_t state_count = x86_FLOAT_STATE64_COUNT;
+        if (thread_get_state(static_cast<thread_act_t>(thread_id), x86_FLOAT_STATE64,
+                             reinterpret_cast<thread_state_t>(&state), &state_count) != KERN_SUCCESS) {
+            return std::nullopt;
+        }
+        // XMM0 to XMM15 are separate fields that follow one another.
+        static_assert(offsetof(x86_float_state64_t, __fpu_xmm15) - offsetof(x86_float_state64_t, __fpu_xmm0) == 15 * sizeof(vector_registers::value));
+        vector_registers registers;
+        std::memcpy(registers.values.data(), reinterpret_cast<const uint8_t*>(&state) + offsetof(x86_float_state64_t, __fpu_xmm0), sizeof(registers.values));
+        return registers;
+    #else
+        (void)thread_id;
+        return std::nullopt;
+    #endif
+    }
+
+    bool debugger::write_vector_registers(uint64_t thread_id, const vector_registers& registers) {
+    #if defined(__x86_64__)
+        x86_float_state64_t state{};
+        mach_msg_type_number_t state_count = x86_FLOAT_STATE64_COUNT;
+        if (thread_get_state(static_cast<thread_act_t>(thread_id), x86_FLOAT_STATE64,
+                             reinterpret_cast<thread_state_t>(&state), &state_count) != KERN_SUCCESS) {
+            return false;
+        }
+        std::memcpy(reinterpret_cast<uint8_t*>(&state) + offsetof(x86_float_state64_t, __fpu_xmm0), registers.values.data(), sizeof(registers.values));
+        return thread_set_state(static_cast<thread_act_t>(thread_id), x86_FLOAT_STATE64,
+                                reinterpret_cast<thread_state_t>(&state), x86_FLOAT_STATE64_COUNT) == KERN_SUCCESS;
     #else
         (void)thread_id;
         (void)registers;
@@ -756,6 +835,55 @@ namespace bytebinder {
         raw.sp = registers.stack_pointer;
         raw.pc = registers.instruction_pointer;
         return ptrace_call(PTRACE_SETREGSET, static_cast<pid_t>(thread_id), NT_PRSTATUS, &io_vector) >= 0;
+    #else
+        (void)thread_id;
+        (void)registers;
+        return false;
+    #endif
+    }
+
+    std::optional<vector_registers> debugger::read_vector_registers(uint64_t thread_id) {
+    #if defined(__x86_64__)
+        user_fpregs_struct raw{};
+        if (ptrace_call(PTRACE_GETFPREGS, static_cast<pid_t>(thread_id), nullptr, &raw) < 0) {
+            return std::nullopt;
+        }
+        vector_registers registers;
+        static_assert(sizeof(registers.values) == sizeof(raw.xmm_space));
+        std::memcpy(registers.values.data(), raw.xmm_space, sizeof(registers.values));
+        return registers;
+    #elif defined(__aarch64__)
+        user_fpsimd_state raw{};
+        struct iovec io_vector { &raw, sizeof(raw) };
+        if (ptrace_call(PTRACE_GETREGSET, static_cast<pid_t>(thread_id), NT_PRFPREG, &io_vector) < 0) {
+            return std::nullopt;
+        }
+        vector_registers registers;
+        static_assert(sizeof(registers.values) == sizeof(raw.vregs));
+        std::memcpy(registers.values.data(), raw.vregs, sizeof(registers.values));
+        return registers;
+    #else
+        (void)thread_id;
+        return std::nullopt;
+    #endif
+    }
+
+    bool debugger::write_vector_registers(uint64_t thread_id, const vector_registers& registers) {
+    #if defined(__x86_64__)
+        user_fpregs_struct raw{};
+        if (ptrace_call(PTRACE_GETFPREGS, static_cast<pid_t>(thread_id), nullptr, &raw) < 0) {
+            return false;
+        }
+        std::memcpy(raw.xmm_space, registers.values.data(), sizeof(registers.values));
+        return ptrace_call(PTRACE_SETFPREGS, static_cast<pid_t>(thread_id), nullptr, &raw) >= 0;
+    #elif defined(__aarch64__)
+        user_fpsimd_state raw{};
+        struct iovec io_vector { &raw, sizeof(raw) };
+        if (ptrace_call(PTRACE_GETREGSET, static_cast<pid_t>(thread_id), NT_PRFPREG, &io_vector) < 0) {
+            return false;
+        }
+        std::memcpy(raw.vregs, registers.values.data(), sizeof(registers.values));
+        return ptrace_call(PTRACE_SETREGSET, static_cast<pid_t>(thread_id), NT_PRFPREG, &io_vector) >= 0;
     #else
         (void)thread_id;
         (void)registers;

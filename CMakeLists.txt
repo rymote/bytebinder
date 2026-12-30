@@ -105,6 +105,7 @@ set(BYTEBINDER_PUBLIC_HEADERS
     include/bb_code_scan.h
     include/bb_code_writer.h
     include/bb_cpu_registers.h
+    include/bb_vector_registers.h
     include/bb_debug_event.h
     include/bb_debug_event_kind.h
     include/bb_debug_register_encoding.h

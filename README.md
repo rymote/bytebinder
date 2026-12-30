@@ -62,7 +62,7 @@
 - **Progressive value scanning**: Cheat Engine-style `scan_session` with first scan (exact/range/unknown), next-scan predicates (changed/unchanged/increased/decreased/by delta), single-level undo, alignment and region/module filters, cancel flag and progress callback.
 - **Reverse pointer scanning**: `pointer_scanner` builds a slot index and finds static-based `pointer_path`s that resolve to a volatile address and survive restarts; emitted paths feed straight into `resolve_chain`/`watch_chain`.
 - **Process and thread enumeration**: `list_processes`/`find_processes_by_name` and `list_threads` across Windows, Linux, and macOS.
-- **Debugger primitives**: `debugger` offers thread suspend/resume, register read/write (`cpu_registers`), hardware watchpoints (`set_watchpoint`/`clear_watchpoint`, up to four slots), and an exception-wait loop (`attach`/`wait_for_event`/`continue_event`) that reports watchpoint hits with the faulting instruction: the core of "find what writes this address". Runs on x86/x86_64, on Linux on arm64, and on macOS on Apple silicon, where it can also step single instructions (`step_thread`).
+- **Debugger primitives**: `debugger` offers thread suspend/resume, integer and vector register read/write (`cpu_registers`, `vector_registers`), hardware watchpoints (`set_watchpoint`/`clear_watchpoint`, up to four slots), and an exception-wait loop (`attach`/`wait_for_event`/`continue_event`) that reports watchpoint hits with the faulting instruction: the core of "find what writes this address". Runs on x86/x86_64, on Linux on arm64, and on macOS on Apple silicon, where it can also step single instructions (`step_thread`).
 - **Memory watching**: cancellable polling with RAII handles.
 - **Foreign protection changes**: `ptrace`-injected `mprotect` on Linux x86_64, aarch64, and 32-bit ARM (with multi-thread freeze); `mach_vm_protect` on a `task_for_pid` port on macOS.
 - **Robust error handling**: typed exceptions with `memory_error_code`.
@@ -379,7 +379,8 @@ while (auto event = debug_session.wait_for_event(/*timeout_ms=*/5000)) {
 ```
 
 `debugger` also exposes `suspend_thread`/`resume_thread` and
-`read_registers`/`write_registers`. Hardware watchpoints and the event loop use
+`read_registers`/`write_registers`, and `read_vector_registers`/`write_vector_registers` for
+floating-point and vector values. Hardware watchpoints and the event loop use
 the CPU debug registers on x86/x86_64 and on arm64; attaching to another process needs the
 same privileges as any debugger (a parent always qualifies; otherwise
 `yama.ptrace_scope`/`CAP_SYS_PTRACE` on Linux, or root / the debugger
@@ -649,7 +650,7 @@ The full surface is documented inline in `include/`. The summary below is a navi
 | `bb_pointer_scanner.h` | `pointer_scanner`, `pointer_path`, `pointer_scan_options` |
 | `bb_process_enumeration.h` | `process_entry`, `list_processes`, `find_processes_by_name` |
 | `bb_thread_enumeration.h` | `thread_entry`, `list_threads`, `list_current_process_threads` |
-| `bb_debugger.h` | `debugger`, `cpu_registers`, `watchpoint`, `watchpoint_condition`, `debug_event`, `debug_event_kind`, `debug_register_encoding` |
+| `bb_debugger.h` | `debugger`, `cpu_registers`, `vector_registers`, `watchpoint`, `watchpoint_condition`, `debug_event`, `debug_event_kind`, `debug_register_encoding` |
 | `bb_code_scan.h` | `xref`, `xref_kind`, `function_entry`, `function_source`, `instruction_pattern_element`, `find_xrefs`, `find_functions`, `find_prologues`, `find_instruction_pattern` |
 | `bb_heuristics.h` | `vtable_candidate`, `string_table_run`, `find_vtables`, `find_string_tables` |
 | `bb_dump.h` | `memory_dump_options`, `memory_dump_result`, `dump_memory` |

@@ -10,7 +10,7 @@
 /**
  * @file
  * @brief Thread-level debugging primitives: suspend and resume a thread, read or
- *        write its integer registers, arm or clear the CPU's hardware watchpoints
+ *        write its integer and vector registers, arm or clear the CPU's hardware watchpoints
  *        on it, and run the debug event loop that catches a watchpoint trap and
  *        reports the faulting instruction. Together these are "find what accesses
  *        this address": arm a watchpoint, then wait for the hit.
@@ -44,6 +44,7 @@
 #include "bb_cpu_registers.h"
 #include "bb_debug_event.h"
 #include "bb_thread_entry.h"
+#include "bb_vector_registers.h"
 #include "bb_watchpoint.h"
 
 #include <cstdint>
@@ -112,6 +113,21 @@ namespace bytebinder {
          *        failure.
          */
         bool write_registers(uint64_t thread_id, const cpu_registers& registers);
+
+        /**
+         * @brief Reads @p thread_id's vector registers, which hold floating-point
+         *        arguments and results. The thread must be suspended or stopped on
+         *        an event. Returns nullopt on failure and on 32-bit processors.
+         */
+        [[nodiscard]] std::optional<vector_registers> read_vector_registers(uint64_t thread_id);
+
+        /**
+         * @brief Writes @p thread_id's vector registers from @p registers and
+         *        leaves its floating-point control and status alone. The thread must
+         *        be suspended or stopped on an event. Returns false on failure and
+         *        on 32-bit processors.
+         */
+        bool write_vector_registers(uint64_t thread_id, const vector_registers& registers);
 
         /// @brief The number of hardware watchpoint slots a thread has (four on
         ///        x86, x86_64 and arm64).

@@ -10,6 +10,7 @@
 #include "bb_mach_arm64_debugger.h"
 
 #include <algorithm>
+#include <cstring>
 #include <utility>
 
 #include <mach/arm/exception.h>
@@ -49,6 +50,15 @@ namespace bytebinder::darwin {
             registers.general_registers[29] = registers.frame_pointer;
             registers.general_registers[30] = arm_thread_state64_get_lr(state);
             return registers;
+        }
+
+        std::optional<arm_neon_state64_t> read_vector_state(thread_act_t thread_port) {
+            arm_neon_state64_t state{};
+            mach_msg_type_number_t count = ARM_NEON_STATE64_COUNT;
+            if (thread_get_state(thread_port, ARM_NEON_STATE64, reinterpret_cast<thread_state_t>(&state), &count) != KERN_SUCCESS) {
+                return std::nullopt;
+            }
+            return state;
         }
 
         bool is_execute_condition(const watchpoint& point) {
@@ -134,6 +144,28 @@ namespace bytebinder::darwin {
         arm_thread_state64_set_fp(state, registers.general_registers[29]);
         arm_thread_state64_set_lr_fptr(state, reinterpret_cast<void*>(registers.general_registers[30]));
         return thread_set_state(thread->port(), ARM_THREAD_STATE64, reinterpret_cast<thread_state_t>(&state), ARM_THREAD_STATE64_COUNT) == KERN_SUCCESS;
+    }
+
+    std::optional<vector_registers> mach_arm64_debugger::read_vector_registers(uint64_t thread_id) {
+        const auto thread = task.find_thread(thread_id);
+        const auto state = thread.has_value() ? read_vector_state(thread->port()) : std::nullopt;
+        if (!state.has_value()) {
+            return std::nullopt;
+        }
+        vector_registers registers;
+        static_assert(sizeof(registers.values) == sizeof(state->__v));
+        std::memcpy(registers.values.data(), state->__v, sizeof(state->__v));
+        return registers;
+    }
+
+    bool mach_arm64_debugger::write_vector_registers(uint64_t thread_id, const vector_registers& registers) {
+        const auto thread = task.find_thread(thread_id);
+        auto state = thread.has_value() ? read_vector_state(thread->port()) : std::nullopt;
+        if (!state.has_value()) {
+            return false;
+        }
+        std::memcpy(state->__v, registers.values.data(), sizeof(state->__v));
+        return thread_set_state(thread->port(), ARM_NEON_STATE64, reinterpret_cast<thread_state_t>(&*state), ARM_NEON_STATE64_COUNT) == KERN_SUCCESS;
     }
 
     bool mach_arm64_debugger::apply_debug_state(thread_act_t thread_port, uint64_t thread_id, bool arms_data, bool arms_execute, bool steps_once) const {

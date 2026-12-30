@@ -44,9 +44,9 @@ TEST_CASE("mem::disasm works through a remote-style accessor", "[mem][disasm][re
     REQUIRE(current_pid.has_value());
     auto self_via_remote = bb::process::attach(*current_pid);
 
-    auto code_at_test_function = self_via_remote.at(
-        reinterpret_cast<uintptr_t>(&bytebinder_test_marker_function));
-    auto decoded = code_at_test_function.disasm(/*max_instructions=*/1);
+    // Fixed x86 code, because a function of an arm64 program only decodes as x86 by chance.
+    static const uint8_t code[] = {0x48, 0x89, 0xD8, 0xC3};
+    auto decoded = self_via_remote.at(reinterpret_cast<uintptr_t>(code)).disasm(/*max_instructions=*/1);
     REQUIRE_FALSE(decoded.empty());
     REQUIRE(decoded.front().length > 0);
 }

@@ -25,6 +25,7 @@
 #include "bb_mach_task.h"
 #include "bb_mach_thread_step.h"
 #include "bb_thread_entry.h"
+#include "bb_vector_registers.h"
 #include "bb_watchpoint.h"
 
 namespace bytebinder::darwin {
@@ -49,6 +50,8 @@ namespace bytebinder::darwin {
         void resume_threads(const std::set<uint64_t>& thread_ids);
         [[nodiscard]] std::optional<cpu_registers> read_registers(uint64_t thread_id);
         bool write_registers(uint64_t thread_id, const cpu_registers& registers);
+        [[nodiscard]] std::optional<vector_registers> read_vector_registers(uint64_t thread_id);
+        bool write_vector_registers(uint64_t thread_id, const vector_registers& registers);
         bool set_watchpoint(uint64_t thread_id, int slot, const watchpoint& point);
         bool clear_watchpoint(uint64_t thread_id, int slot);
         bool attach();
