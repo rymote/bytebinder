@@ -228,19 +228,16 @@ TEST_CASE("Memory comparison validation", "[mem]") {
     }
 }
 
-int testInitValue = 5;
-static bb::init_func InitFunc([] {
-    testInitValue = 10;
-});
-
 TEST_CASE("Initializer system", "[mem]") {
-    SECTION("Initial value of the test variable is correctly set") {
-        REQUIRE(testInitValue == 5);
-    }
+    // Registered here because tests of hooks run and clear the initializers too.
+    int testInitValue = 5;
+    const bb::init_func initializer([&testInitValue] {
+        testInitValue = 10;
+    });
+    CHECK(testInitValue == 5);
     bb::run_init_funcs();
-    SECTION("Test variable has the correct value after init funcs ran") {
-        REQUIRE(testInitValue == 10);
-    }
+    bb::function_initializers().clear();
+    CHECK(testInitValue == 10);
 }
 
 TEST_CASE("mem::find locates a buffer and reports misses", "[mem][find]") {

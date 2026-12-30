@@ -178,7 +178,7 @@ TEST_CASE("process::scan_value_with_mask matches low byte only", "[process][scan
     REQUIRE_FALSE(self_modules.empty());
 
     auto result = current_process.scan_value_with_mask<uint32_t>(
-        0x42u, 0xFFu, self_modules.front().name);
+        0x42u, 0xFFu, self_modules.front().name, sizeof(uint32_t), 0);
 
     bool found_10 = false, found_20 = false, found_30 = false;
     for (uintptr_t address : result.matches) {

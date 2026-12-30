@@ -291,7 +291,7 @@ namespace bytebinder {
             if (progress_callback) progress_callback({static_cast<size_t>(static_cast<double>(bytes_total) * (static_cast<double>(done) / static_cast<double>(windows.size()))), bytes_total, found.load()});
         };
         with_type(type, [&](auto sample) {
-            using value_type = decltype(sample);
+            using element_type = decltype(sample);
             const auto scan = [&](auto test) {
                 for_each_index(windows.size(), cancel_flag, [&](size_t index) {
                     const window& current = windows[index];
@@ -305,7 +305,7 @@ namespace bytebinder {
                     size_t count = 0;
                     for (const auto& [begin, end] : ranges) {
                         for (size_t slot = (begin + stride - 1) / stride; slot * stride + width <= end; ++slot) {
-                            value_type value;
+                            element_type value;
                             std::memcpy(&value, buffer.data() + slot * stride, sizeof(value));
                             if (test(value, value)) {
                                 kept[slot / 64] |= uint64_t{1} << (slot % 64);
@@ -325,9 +325,9 @@ namespace bytebinder {
                 }, report);
             };
             if (constraint == nullptr) {
-                scan([](value_type, value_type) { return true; });
+                scan([](element_type, element_type) { return true; });
             } else {
-                with_test<value_type>(*constraint, scan);
+                with_test<element_type>(*constraint, scan);
             }
         });
 
@@ -350,11 +350,11 @@ namespace bytebinder {
         std::atomic<size_t> found{0};
         memory_accessor& accessor = target.accessor();
         with_type(type, [&](auto sample) {
-            using value_type = decltype(sample);
-            with_test<value_type>(constraint, [&](auto test) {
+            using element_type = decltype(sample);
+            with_test<element_type>(constraint, [&](auto test) {
                 const auto passes = [&](const uint8_t* current, const uint8_t* previous) {
-                    value_type value;
-                    value_type previous_value;
+                    element_type value;
+                    element_type previous_value;
                     std::memcpy(&value, current, sizeof(value));
                     std::memcpy(&previous_value, previous, sizeof(value));
                     return test(value, previous_value);
