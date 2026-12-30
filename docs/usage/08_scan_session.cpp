@@ -2,7 +2,7 @@
 //
 // A Cheat Engine-style progressive value search in this process: find an exact
 // value, then narrow the survivors across mutations with next-scan predicates
-// (decreased, equals, ...), with a single level of undo. The same session drives
+// (decreased, equals, ...), with undo. The same session drives
 // a remote target: swap bb::process::current() for bb::process::attach(pid).
 
 #include <bytebinder.h>
@@ -34,7 +34,7 @@ int main() {
         std::printf("  candidate at 0x%" PRIxPTR "\n", match.address);
     }
 
-    // One level of undo restores the survivor set from before the last next_scan.
+    // Undo restores the survivor set from before the last next_scan.
     session.undo();
     std::printf("after undo: %zu candidate(s)\n", session.result_count());
 

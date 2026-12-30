@@ -22,6 +22,7 @@ namespace bytebinder::darwin {
         task_t task_port = MACH_PORT_NULL;
         uint64_t thread_id = 0;
         bool steps_before_resuming = false;
+        bool is_crash = false;
     };
 }
 

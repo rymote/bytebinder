@@ -24,7 +24,11 @@ namespace {
     //             option and result types they use. debugger gained stepping and
     //             macOS arm64 support, and cpu_registers holds X0..X30 on arm64.
     //             The headers no longer include PolyHook.
-    constexpr uint32_t kAbiRevision = 3;
+    // Revision 4: debug_event reports accessed_address, scan_constraint has a
+    //             float tolerance, and scan_session keeps its results and a
+    //             longer undo history in shared result sets. debugger reads
+    //             and writes vector registers.
+    constexpr uint32_t kAbiRevision = 4;
 }
 
 extern "C" const char* bytebinder_version(void) {

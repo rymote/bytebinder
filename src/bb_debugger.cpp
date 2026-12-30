@@ -284,6 +284,9 @@ namespace bytebinder {
                     event.kind = debug_event_kind::breakpoint_hit;
                 } else {
                     event.kind = debug_event_kind::exception;
+                    if (record.ExceptionCode == static_cast<DWORD>(EXCEPTION_ACCESS_VIOLATION) && record.NumberParameters >= 2) {
+                        event.accessed_address = record.ExceptionInformation[1];
+                    }
                 }
                 break;
             }

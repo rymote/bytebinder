@@ -25,6 +25,8 @@ namespace bytebinder::darwin {
         constexpr int maximum_detach_events = 1000;
         constexpr uint64_t instruction_bytes = 4;
         constexpr uint64_t single_step_flag = 1;
+        // Breakpoints and steps, and what ends a program that does not handle it.
+        constexpr exception_mask_t debugged_exceptions = EXC_MASK_BREAKPOINT | EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION | EXC_MASK_ARITHMETIC;
         constexpr uint32_t control_enabled = 1;
         constexpr uint32_t control_user_mode = 2U << 1U;
         constexpr uint32_t control_loads = 1U << 3U;
@@ -224,8 +226,8 @@ namespace bytebinder::darwin {
         mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND);
         saved_ports = {};
         saved_ports.count = EXC_TYPES_COUNT;
-        const bool is_redirected = task_get_exception_ports(task.port(), EXC_MASK_BREAKPOINT, saved_ports.masks.data(), &saved_ports.count, saved_ports.ports.data(), saved_ports.behaviors.data(), saved_ports.flavors.data()) == KERN_SUCCESS
-            && task_set_exception_ports(task.port(), EXC_MASK_BREAKPOINT, port, static_cast<exception_behavior_t>(EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES), THREAD_STATE_NONE) == KERN_SUCCESS;
+        const bool is_redirected = task_get_exception_ports(task.port(), debugged_exceptions, saved_ports.masks.data(), &saved_ports.count, saved_ports.ports.data(), saved_ports.behaviors.data(), saved_ports.flavors.data()) == KERN_SUCCESS
+            && task_set_exception_ports(task.port(), debugged_exceptions, port, static_cast<exception_behavior_t>(EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES), THREAD_STATE_NONE) == KERN_SUCCESS;
         if (!is_redirected) {
             mach_port_deallocate(mach_task_self(), port);
             mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1);
@@ -258,7 +260,7 @@ namespace bytebinder::darwin {
         }
         steps.clear();
         ready_events.clear();
-        answer_held_exception(true);
+        answer_held_exception(!held_exception.has_value() || !held_exception->is_crash);
 
         // A trap that is still on its way here would kill the target if nobody answered it.
         for (int answered = 0; answered < maximum_detach_events; ++answered) {
@@ -269,10 +271,10 @@ namespace bytebinder::darwin {
             hold_exception(*request);
             apply_debug_state(held_exception->thread_port, held_exception->thread_id, false, false, false);
             const auto registers = read_thread_state(held_exception->thread_port);
-            answer_held_exception(!registers.has_value() || !has_breakpoint_at(registers->instruction_pointer));
+            answer_held_exception(!held_exception->is_crash && (!registers.has_value() || !has_breakpoint_at(registers->instruction_pointer)));
         }
 
-        task_set_exception_ports(task.port(), EXC_MASK_BREAKPOINT, MACH_PORT_NULL, EXCEPTION_DEFAULT, THREAD_STATE_NONE);
+        task_set_exception_ports(task.port(), debugged_exceptions, MACH_PORT_NULL, EXCEPTION_DEFAULT, THREAD_STATE_NONE);
         for (mach_msg_type_number_t index = 0; index < saved_ports.count; ++index) {
             if (saved_ports.ports[index] != MACH_PORT_NULL) {
                 task_set_exception_ports(task.port(), saved_ports.masks[index], saved_ports.ports[index], saved_ports.behaviors[index], saved_ports.flavors[index]);
@@ -302,6 +304,7 @@ namespace bytebinder::darwin {
         held.thread_port = request.thread.name;
         held.task_port = request.task.name;
         held.thread_id = mach_thread::identifier_of(request.thread.name);
+        held.is_crash = request.exception != EXC_BREAKPOINT;
         held_exception = held;
     }
 
@@ -381,6 +384,18 @@ namespace bytebinder::darwin {
         event.registers = *registers;
         event.exception_address = registers->instruction_pointer;
         event.native_exception_code = static_cast<uint32_t>(request.codes[0]);
+
+        if (request.exception != EXC_BREAKPOINT) {
+            // A step cannot finish on an instruction that does not run.
+            if (steps.erase(thread_id) > 0) {
+                apply_debug_state(thread_port, thread_id, true, true, false);
+            }
+            event.kind = debug_event_kind::exception;
+            event.native_exception_code = static_cast<uint32_t>(request.exception);
+            event.accessed_address = request.exception == EXC_BAD_ACCESS ? static_cast<uint64_t>(request.codes[1]) : 0;
+            ready_events.push_back(event);
+            return true;
+        }
 
         const auto active_step = steps.find(thread_id);
         if (request.codes[0] == EXC_ARM_DA_DEBUG) {

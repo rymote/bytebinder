@@ -33,6 +33,10 @@ namespace bytebinder {
         int64_t integer_operand_high = 0;
         double float_operand = 0.0;
         double float_operand_high = 0.0;
+        /// How far a float may be from the operand of equal, not_equal,
+        /// increased_by and decreased_by and still count as the same. A value
+        /// shown as 99.87 is found with 99.87 and a tolerance of 0.005.
+        double float_tolerance = 0.0;
 
         template<typename ValueType>
         static scan_constraint with_operand(scan_compare compare, ValueType operand) {

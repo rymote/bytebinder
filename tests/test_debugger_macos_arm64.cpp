@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstring>
 #include <functional>
 #include <optional>
@@ -31,6 +32,8 @@ namespace {
     uint32_t start_counting_child(useconds_t pause) {
         const pid_t child = fork();
         if (child == 0) {
+            // A crash of the child would otherwise be reported as one of the tests.
+            signal(SIGSEGV, SIG_DFL);
             for (;;) {
                 advance_watched_value();
                 usleep(pause);
@@ -308,6 +311,38 @@ TEST_CASE("arm64 debugger steps a suspended thread", "[debugger][arm64][eventloo
     REQUIRE(session.continue_event(*stepped, true));
     CHECK(session.detach());
     CHECK(child.keeps_counting());
+}
+
+TEST_CASE("arm64 debugger reports a crash that can be repaired or passed on", "[debugger][arm64][eventloop]") {
+    const counting_child child;
+    REQUIRE_CHILD_ACCESS(child);
+    const auto function = reinterpret_cast<uintptr_t>(&advance_watched_value);
+    const auto target = bb::process::attach(child.process_id);
+    const std::vector<uint8_t> original = target.at(function).read_bytes(2 * instruction_bytes);
+    // mov x9, #0x40 and ldr x9, [x9]
+    const std::vector<uint8_t> crashing_code = {0x09, 0x08, 0x80, 0xD2, 0x29, 0x01, 0x40, 0xF9};
+    bb::debugger session(child.process_id);
+    REQUIRE(session.attach());
+    bb::write_code(target, function, crashing_code);
+
+    const auto crash = wait_for_kind(session, bb::debug_event_kind::exception);
+    REQUIRE(crash.has_value());
+    CHECK(crash->exception_address == function + instruction_bytes);
+    CHECK(crash->accessed_address == 0x40);
+    CHECK(crash->native_exception_code == EXC_BAD_ACCESS);
+
+    bb::write_code(target, function, original);
+    auto registers = crash->registers;
+    registers.instruction_pointer = function;
+    REQUIRE(session.write_registers(crash->thread_id, registers));
+    REQUIRE(session.continue_event(*crash, true));
+    CHECK(child.keeps_counting());
+
+    bb::write_code(target, function, crashing_code);
+    const auto last_crash = wait_for_kind(session, bb::debug_event_kind::exception);
+    REQUIRE(last_crash.has_value());
+    REQUIRE(session.continue_event(*last_crash, false));
+    CHECK(wait_for_kind(session, bb::debug_event_kind::process_exited).has_value());
 }
 
 TEST_CASE("arm64 debugger notices the target's exit", "[debugger][arm64][eventloop]") {

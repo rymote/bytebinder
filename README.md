@@ -59,10 +59,10 @@
 - **Launching**: `bb::launch_process` starts a program, optionally held before its first instruction; `bb::find_entry_point` says where its own code begins.
 - **Symbol resolution**: `process.resolve_symbol(name)` and `process.symbolize(addr)`: Linux ELF `.dynsym`/`.symtab` parser, Windows DbgHelp, macOS Mach-O `LC_SYMTAB` (including dyld shared cache images).
 - **Memory scanning and pattern matching**: IDA-style signatures with chunked-read scanning for remote targets.
-- **Progressive value scanning**: Cheat Engine-style `scan_session` with first scan (exact/range/unknown), next-scan predicates (changed/unchanged/increased/decreased/by delta), single-level undo, alignment and region/module filters, cancel flag and progress callback.
+- **Progressive value scanning**: Cheat Engine-style `scan_session` with first scan (exact/range/unknown), next-scan predicates (changed/unchanged/increased/decreased/by delta), undo, a tolerance for floats, alignment and region/module filters, cancel flag and progress callback.
 - **Reverse pointer scanning**: `pointer_scanner` builds a slot index and finds static-based `pointer_path`s that resolve to a volatile address and survive restarts; emitted paths feed straight into `resolve_chain`/`watch_chain`.
 - **Process and thread enumeration**: `list_processes`/`find_processes_by_name` and `list_threads` across Windows, Linux, and macOS.
-- **Debugger primitives**: `debugger` offers thread suspend/resume, integer and vector register read/write (`cpu_registers`, `vector_registers`), hardware watchpoints (`set_watchpoint`/`clear_watchpoint`, up to four slots), and an exception-wait loop (`attach`/`wait_for_event`/`continue_event`) that reports watchpoint hits with the faulting instruction: the core of "find what writes this address". Runs on x86/x86_64, on Linux on arm64, and on macOS on Apple silicon, where it can also step single instructions (`step_thread`).
+- **Debugger primitives**: `debugger` offers thread suspend/resume, integer and vector register read/write (`cpu_registers`, `vector_registers`), hardware watchpoints (`set_watchpoint`/`clear_watchpoint`, up to four slots), and an exception-wait loop (`attach`/`wait_for_event`/`continue_event`) that reports watchpoint hits with the faulting instruction: the core of "find what writes this address". A crash arrives as an `exception` event before the target handles it, with the address it tried to reach. Runs on x86/x86_64, on Linux on arm64, and on macOS on Apple silicon, where it can also step single instructions (`step_thread`).
 - **Memory watching**: cancellable polling with RAII handles.
 - **Foreign protection changes**: `ptrace`-injected `mprotect` on Linux x86_64, aarch64, and 32-bit ARM (with multi-thread freeze); `mach_vm_protect` on a `task_for_pid` port on macOS.
 - **Robust error handling**: typed exceptions with `memory_error_code`.
@@ -332,7 +332,7 @@ session.next_scan(bb::scan_constraint::equals<int32_t>(80));
 for (const auto& match : session.results()) {
     std::printf("candidate at 0x%zx\n", static_cast<size_t>(match.address));
 }
-session.undo();   // one level: back to the previous survivor set
+session.undo();   // back to the previous survivor set
 ```
 
 First scan can be exact, a range (`between`), or `first_scan_unknown()` (keep

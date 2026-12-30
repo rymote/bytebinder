@@ -7,107 +7,210 @@
 
 #include "bb_scan_session.h"
 #include "bb_memory_exceptions.h"
+#include "bb_scan_result_set.h"
 
+#include <algorithm>
+#include <bit>
+#include <chrono>
+#include <cmath>
 #include <cstring>
+#include <exception>
+#include <mutex>
+#include <system_error>
+#include <thread>
 #include <type_traits>
 
 namespace bytebinder {
     namespace {
-        template<typename ValueType>
-        bool compare_typed(const uint8_t* current_bytes,
-                           const uint8_t* previous_bytes,
-                           bool have_previous,
-                           const scan_constraint& constraint) {
-            ValueType value;
-            std::memcpy(&value, current_bytes, sizeof(ValueType));
+        constexpr size_t window_step = 64 * 1024;
+        constexpr size_t readable_unit = 4096;
+        constexpr size_t most_undo_steps = 32;
+        constexpr size_t most_undo_memory = size_t{1} << 30;
+        constexpr size_t windows_per_thread = 16;
 
-            const auto operand = [&]() -> ValueType {
-                if constexpr (std::is_floating_point_v<ValueType>) {
-                    return static_cast<ValueType>(constraint.float_operand);
-                } else {
-                    return static_cast<ValueType>(constraint.integer_operand);
-                }
-            };
-            const auto operand_high = [&]() -> ValueType {
-                if constexpr (std::is_floating_point_v<ValueType>) {
-                    return static_cast<ValueType>(constraint.float_operand_high);
-                } else {
-                    return static_cast<ValueType>(constraint.integer_operand_high);
-                }
-            };
+        using byte_range = std::pair<size_t, size_t>;
 
-            switch (constraint.compare) {
-                case scan_compare::equal:            return value == operand();
-                case scan_compare::not_equal:        return value != operand();
-                case scan_compare::greater:          return value >  operand();
-                case scan_compare::less:             return value <  operand();
-                case scan_compare::greater_or_equal: return value >= operand();
-                case scan_compare::less_or_equal:    return value <= operand();
-                case scan_compare::between:          return value >= operand() && value <= operand_high();
-                default:                             break;
+        // Calls the visitor with a test of a value against its previous one, so
+        // that the kind of comparison is chosen once and not for every value.
+        template<typename ValueType, typename Visitor>
+        void with_test(const scan_constraint& constraint, Visitor&& visitor) {
+            constexpr bool is_float = std::is_floating_point_v<ValueType>;
+            ValueType low;
+            ValueType high;
+            if constexpr (is_float) {
+                low = static_cast<ValueType>(constraint.float_operand);
+                high = static_cast<ValueType>(constraint.float_operand_high);
+            } else {
+                low = static_cast<ValueType>(constraint.integer_operand);
+                high = static_cast<ValueType>(constraint.integer_operand_high);
             }
-
-            if (!have_previous) return false;
-            ValueType previous;
-            std::memcpy(&previous, previous_bytes, sizeof(ValueType));
+            const double tolerance = constraint.float_tolerance;
+            const auto is_same = [tolerance](ValueType value, ValueType expected) {
+                if constexpr (is_float) {
+                    return value == expected || (tolerance > 0.0 && std::fabs(static_cast<double>(value) - static_cast<double>(expected)) <= tolerance);
+                } else {
+                    return value == expected;
+                }
+            };
+            // Not a number is never equal to itself, but it has not changed either.
+            const auto is_untouched = [](ValueType value, ValueType previous) {
+                return std::memcmp(&value, &previous, sizeof(ValueType)) == 0;
+            };
             switch (constraint.compare) {
-                case scan_compare::changed:      return value != previous;
-                case scan_compare::unchanged:    return value == previous;
-                case scan_compare::increased:    return value >  previous;
-                case scan_compare::decreased:    return value <  previous;
-                case scan_compare::increased_by: return value == static_cast<ValueType>(previous + operand());
-                case scan_compare::decreased_by: return value == static_cast<ValueType>(previous - operand());
-                default:                         return false;
+                case scan_compare::equal:            visitor([=](ValueType value, ValueType) { return is_same(value, low); }); break;
+                case scan_compare::not_equal:        visitor([=](ValueType value, ValueType) { return !is_same(value, low); }); break;
+                case scan_compare::greater:          visitor([=](ValueType value, ValueType) { return value > low; }); break;
+                case scan_compare::less:             visitor([=](ValueType value, ValueType) { return value < low; }); break;
+                case scan_compare::greater_or_equal: visitor([=](ValueType value, ValueType) { return value >= low; }); break;
+                case scan_compare::less_or_equal:    visitor([=](ValueType value, ValueType) { return value <= low; }); break;
+                case scan_compare::between:          visitor([=](ValueType value, ValueType) { return value >= low && value <= high; }); break;
+                case scan_compare::changed:          visitor([=](ValueType value, ValueType previous) { return !is_untouched(value, previous); }); break;
+                case scan_compare::unchanged:        visitor([=](ValueType value, ValueType previous) { return is_untouched(value, previous); }); break;
+                case scan_compare::increased:        visitor([=](ValueType value, ValueType previous) { return value > previous; }); break;
+                case scan_compare::decreased:        visitor([=](ValueType value, ValueType previous) { return value < previous; }); break;
+                case scan_compare::increased_by:     visitor([=](ValueType value, ValueType previous) { return is_same(value, static_cast<ValueType>(previous + low)); }); break;
+                case scan_compare::decreased_by:     visitor([=](ValueType value, ValueType previous) { return is_same(value, static_cast<ValueType>(previous - low)); }); break;
             }
         }
 
-        bool evaluate_constraint(scan_value_type type,
-                                 const uint8_t* current_bytes,
-                                 const uint8_t* previous_bytes,
-                                 bool have_previous,
-                                 const scan_constraint& constraint) {
+        template<typename Visitor>
+        void with_type(scan_value_type type, Visitor&& visitor) {
             switch (type) {
-                case scan_value_type::int8:    return compare_typed<int8_t>(current_bytes, previous_bytes, have_previous, constraint);
-                case scan_value_type::uint8:   return compare_typed<uint8_t>(current_bytes, previous_bytes, have_previous, constraint);
-                case scan_value_type::int16:   return compare_typed<int16_t>(current_bytes, previous_bytes, have_previous, constraint);
-                case scan_value_type::uint16:  return compare_typed<uint16_t>(current_bytes, previous_bytes, have_previous, constraint);
-                case scan_value_type::int32:   return compare_typed<int32_t>(current_bytes, previous_bytes, have_previous, constraint);
-                case scan_value_type::uint32:  return compare_typed<uint32_t>(current_bytes, previous_bytes, have_previous, constraint);
-                case scan_value_type::int64:   return compare_typed<int64_t>(current_bytes, previous_bytes, have_previous, constraint);
-                case scan_value_type::uint64:  return compare_typed<uint64_t>(current_bytes, previous_bytes, have_previous, constraint);
-                case scan_value_type::float32: return compare_typed<float>(current_bytes, previous_bytes, have_previous, constraint);
-                case scan_value_type::float64: return compare_typed<double>(current_bytes, previous_bytes, have_previous, constraint);
+                case scan_value_type::int8:    visitor(int8_t{}); break;
+                case scan_value_type::uint8:   visitor(uint8_t{}); break;
+                case scan_value_type::int16:   visitor(int16_t{}); break;
+                case scan_value_type::uint16:  visitor(uint16_t{}); break;
+                case scan_value_type::int32:   visitor(int32_t{}); break;
+                case scan_value_type::uint32:  visitor(uint32_t{}); break;
+                case scan_value_type::int64:   visitor(int64_t{}); break;
+                case scan_value_type::uint64:  visitor(uint64_t{}); break;
+                case scan_value_type::float32: visitor(float{}); break;
+                case scan_value_type::float64: visitor(double{}); break;
             }
-            return false;
         }
 
-        // Caches a sliding 64 KiB window so a sorted sweep of nearby addresses
-        // reads the target once per window instead of once per address.
-        class window_reader {
-        public:
-            explicit window_reader(memory_accessor& accessor) : accessor(accessor) {}
-
-            const uint8_t* value_at(uintptr_t address, size_t width) {
-                if (address >= window_start
-                    && address + width <= window_start + window_valid) {
-                    return buffer.data() + (address - window_start);
+        // The parts that could be read. A page in the middle may be gone.
+        void read_ranges(memory_accessor& accessor, uintptr_t address, uint8_t* buffer, size_t size, std::vector<byte_range>& ranges) {
+            ranges.clear();
+            size_t position = accessor.read(address, buffer, size);
+            if (position > 0) ranges.emplace_back(0, position);
+            while (position < size) {
+                const size_t piece = std::min(size - position, readable_unit - (address + position) % readable_unit);
+                const size_t got = accessor.read(address + position, buffer + position, piece);
+                if (got > 0) {
+                    if (!ranges.empty() && ranges.back().second == position) {
+                        ranges.back().second = position + got;
+                    } else {
+                        ranges.emplace_back(position, position + got);
+                    }
                 }
-                if (buffer.size() < window_size) buffer.resize(window_size);
-                window_start = address;
-                window_valid = accessor.read(address, buffer.data(), window_size);
-                if (address + width <= window_start + window_valid) {
-                    return buffer.data();
-                }
-                return nullptr;
+                position += piece;
             }
+        }
 
-        private:
-            static constexpr size_t window_size = 64 * 1024;
-            memory_accessor& accessor;
-            std::vector<uint8_t> buffer;
-            uintptr_t window_start = 0;
-            size_t window_valid = 0;
+        // Turns a block with bits into one with a list where that is smaller.
+        void pack(scan_block& block, size_t width) {
+            if (block.count * sizeof(scan_match) >= block.bytes.size()) return;
+            block.few.reserve(block.count);
+            for (size_t word = 0; word < block.kept.size(); ++word) {
+                for (uint64_t bits = block.kept[word]; bits != 0; bits &= bits - 1) {
+                    const size_t offset = (word * 64 + static_cast<size_t>(std::countr_zero(bits))) * block.stride;
+                    scan_match match;
+                    match.address = block.first_address + offset;
+                    std::memcpy(match.previous_value.data(), block.bytes.data() + offset, width);
+                    block.few.push_back(match);
+                }
+            }
+            block.bytes = {};
+            block.kept = {};
+        }
+
+        struct window {
+            uintptr_t first_address = 0;
+            size_t slot_count = 0;
         };
+
+        // Does the work for every index on several threads. The calling one takes
+        // part and is the only one that reports progress.
+        template<typename Work, typename Report>
+        void for_each_index(size_t count, const std::atomic<bool>* cancel, Work&& work, Report&& report) {
+            std::atomic<size_t> next{0};
+            std::atomic<bool> has_failed{false};
+            std::exception_ptr failure;
+            std::mutex failure_mutex;
+            const auto run = [&](bool reports) {
+                try {
+                    auto last_report = std::chrono::steady_clock::now();
+                    while (!has_failed.load(std::memory_order_relaxed) && (cancel == nullptr || !cancel->load(std::memory_order_relaxed))) {
+                        const size_t index = next.fetch_add(1, std::memory_order_relaxed);
+                        if (index >= count) return;
+                        work(index);
+                        if (reports && std::chrono::steady_clock::now() - last_report > std::chrono::milliseconds(50)) {
+                            last_report = std::chrono::steady_clock::now();
+                            report(std::min(index + 1, count));
+                        }
+                    }
+                } catch (...) {
+                    const std::lock_guard<std::mutex> lock(failure_mutex);
+                    if (!failure) failure = std::current_exception();
+                    has_failed = true;
+                }
+            };
+            const size_t usable = std::clamp<size_t>(std::thread::hardware_concurrency(), 1, 8);
+            std::vector<std::thread> helpers;
+            for (size_t index = 1; index < std::min(usable, count / windows_per_thread); ++index) {
+                try {
+                    helpers.emplace_back(run, false);
+                } catch (const std::system_error&) {
+                    break;
+                }
+            }
+            run(true);
+            for (auto& helper : helpers) helper.join();
+            if (failure) std::rethrow_exception(failure);
+        }
+
+        std::shared_ptr<const scan_result_set> collect(std::vector<scan_block>& blocks) {
+            std::erase_if(blocks, [](const scan_block& block) { return block.count == 0; });
+            return std::make_shared<const scan_result_set>(std::move(blocks));
+        }
+    }
+
+    std::vector<scan_match> scan_result_set::page(size_t first, size_t maximum, size_t width) const {
+        std::vector<scan_match> matches;
+        matches.reserve(std::min(maximum, count > first ? count - first : 0));
+        size_t skipped = first;
+        for (const auto& block : blocks) {
+            if (matches.size() >= maximum) break;
+            if (skipped >= block.count) {
+                skipped -= block.count;
+                continue;
+            }
+            if (!block.is_dense()) {
+                for (size_t index = skipped; index < block.few.size() && matches.size() < maximum; ++index) matches.push_back(block.few[index]);
+                skipped = 0;
+                continue;
+            }
+            for (size_t word = 0; word < block.kept.size() && matches.size() < maximum; ++word) {
+                const auto bits_set = static_cast<size_t>(std::popcount(block.kept[word]));
+                if (skipped >= bits_set) {
+                    skipped -= bits_set;
+                    continue;
+                }
+                for (uint64_t bits = block.kept[word]; bits != 0 && matches.size() < maximum; bits &= bits - 1) {
+                    if (skipped > 0) {
+                        --skipped;
+                        continue;
+                    }
+                    const size_t offset = (word * 64 + static_cast<size_t>(std::countr_zero(bits))) * block.stride;
+                    scan_match match;
+                    match.address = block.first_address + offset;
+                    std::memcpy(match.previous_value.data(), block.bytes.data() + offset, width);
+                    matches.push_back(match);
+                }
+            }
+        }
+        return matches;
     }
 
     scan_session::scan_session(process target, scan_value_type type)
@@ -146,12 +249,9 @@ namespace bytebinder {
 
     size_t scan_session::run_first_scan(const scan_constraint* constraint) {
         const size_t width = scan_value_type_width(type);
-        size_t stride = alignment == 0 ? width : alignment;
-        if (stride == 0) stride = 1;
+        const size_t stride = alignment == 0 ? width : alignment;
 
-        matches.clear();
-        previous_matches.clear();
-        have_undo = false;
+        reset();
 
         std::optional<module_info> restricted_module;
         if (module_restriction.has_value()) {
@@ -163,82 +263,78 @@ namespace bytebinder {
             }
         }
 
-        const auto regions = target.regions(required_region_protection,
-                                            forbidden_region_protection);
-
+        const size_t slots_per_window = std::max<size_t>(window_step / stride, 1);
+        std::vector<window> windows;
         size_t bytes_total = 0;
-        for (const auto& region : regions) bytes_total += region.size;
-        size_t bytes_scanned = 0;
-        size_t bytes_since_progress = 0;
-
-        memory_accessor& accessor = target.accessor();
-        constexpr size_t window_step = 64 * 1024;
-        const size_t window_capacity = window_step + width;
-        std::vector<uint8_t> window_buffer(window_capacity);
-
-        for (const auto& region : regions) {
+        for (const auto& region : target.regions(required_region_protection, forbidden_region_protection)) {
             uintptr_t region_begin = region.base;
             uintptr_t region_end = region.base + region.size;
             if (restricted_module.has_value()) {
-                const uintptr_t module_begin = restricted_module->base;
-                const uintptr_t module_end = restricted_module->base + restricted_module->size;
-                region_begin = std::max(region_begin, module_begin);
-                region_end = std::min(region_end, module_end);
-                if (region_begin >= region_end) continue;
+                region_begin = std::max(region_begin, restricted_module->base);
+                region_end = std::min(region_end, restricted_module->base + restricted_module->size);
             }
+            region_begin += (stride - region_begin % stride) % stride;
+            if (region_begin >= region_end || region_end - region_begin < width) continue;
+            bytes_total += region_end - region_begin;
+            for (size_t slots = (region_end - region_begin - width) / stride + 1; slots > 0;) {
+                const size_t taken = std::min(slots, slots_per_window);
+                windows.push_back({region_begin, taken});
+                region_begin += taken * stride;
+                slots -= taken;
+            }
+        }
 
-            uintptr_t window_start = region_begin;
-            while (window_start + width <= region_end) {
-                if (cancel_flag != nullptr
-                    && cancel_flag->load(std::memory_order_relaxed)) {
-                    scanned = true;
-                    return matches.size();
-                }
-
-                const size_t want_bytes = std::min<size_t>(window_capacity,
-                                                           region_end - window_start);
-                const size_t got_bytes = accessor.read(window_start,
-                                                       window_buffer.data(),
-                                                       want_bytes);
-                if (got_bytes >= width) {
-                    const size_t inclusive_last = got_bytes - width;
-                    const bool is_final_window = want_bytes < window_capacity;
-                    const size_t exclusive_upper = is_final_window
-                        ? inclusive_last + 1
-                        : std::min<size_t>(inclusive_last + 1, window_step);
-
-                    const size_t alignment_remainder = window_start % stride;
-                    size_t offset = alignment_remainder == 0
-                        ? 0
-                        : stride - alignment_remainder;
-
-                    for (; offset < exclusive_upper; offset += stride) {
-                        const uint8_t* current = window_buffer.data() + offset;
-                        if (constraint == nullptr
-                            || evaluate_constraint(type, current, nullptr, false, *constraint)) {
-                            scan_match match;
-                            match.address = window_start + offset;
-                            std::memcpy(match.previous_value.data(), current, width);
-                            matches.push_back(match);
+        std::vector<scan_block> blocks(windows.size());
+        std::atomic<size_t> found{0};
+        memory_accessor& accessor = target.accessor();
+        const auto report = [&](size_t done) {
+            if (progress_callback) progress_callback({static_cast<size_t>(static_cast<double>(bytes_total) * (static_cast<double>(done) / static_cast<double>(windows.size()))), bytes_total, found.load()});
+        };
+        with_type(type, [&](auto sample) {
+            using value_type = decltype(sample);
+            const auto scan = [&](auto test) {
+                for_each_index(windows.size(), cancel_flag, [&](size_t index) {
+                    const window& current = windows[index];
+                    thread_local std::vector<uint8_t> buffer;
+                    thread_local std::vector<uint64_t> kept;
+                    std::vector<byte_range> ranges;
+                    const size_t size = (current.slot_count - 1) * stride + width;
+                    if (buffer.size() < size) buffer.resize(size);
+                    read_ranges(accessor, current.first_address, buffer.data(), size, ranges);
+                    kept.assign((current.slot_count + 63) / 64, 0);
+                    size_t count = 0;
+                    for (const auto& [begin, end] : ranges) {
+                        for (size_t slot = (begin + stride - 1) / stride; slot * stride + width <= end; ++slot) {
+                            value_type value;
+                            std::memcpy(&value, buffer.data() + slot * stride, sizeof(value));
+                            if (test(value, value)) {
+                                kept[slot / 64] |= uint64_t{1} << (slot % 64);
+                                ++count;
+                            }
                         }
                     }
-                }
-
-                window_start += window_step;
-                bytes_scanned += window_step;
-                bytes_since_progress += window_step;
-                if (progress_callback && bytes_since_progress >= (4 * 1024 * 1024)) {
-                    progress_callback({bytes_scanned, bytes_total, matches.size()});
-                    bytes_since_progress = 0;
-                }
+                    if (count == 0) return;
+                    scan_block& block = blocks[index];
+                    block.first_address = current.first_address;
+                    block.stride = stride;
+                    block.count = count;
+                    block.kept = kept;
+                    block.bytes.assign(buffer.begin(), buffer.begin() + static_cast<ptrdiff_t>(size));
+                    pack(block, width);
+                    found += count;
+                }, report);
+            };
+            if (constraint == nullptr) {
+                scan([](value_type, value_type) { return true; });
+            } else {
+                with_test<value_type>(*constraint, scan);
             }
-        }
+        });
 
-        if (progress_callback) {
-            progress_callback({bytes_total, bytes_total, matches.size()});
-        }
+        matches = collect(blocks);
+        if (progress_callback) progress_callback({bytes_total, bytes_total, matches->count});
         scanned = true;
-        return matches.size();
+        return matches->count;
     }
 
     size_t scan_session::next_scan(const scan_constraint& constraint) {
@@ -249,56 +345,108 @@ namespace bytebinder {
         }
 
         const size_t width = scan_value_type_width(type);
-        previous_matches = matches;
-        have_undo = true;
+        const std::vector<scan_block>& earlier = matches->blocks;
+        std::vector<scan_block> blocks(earlier.size());
+        std::atomic<size_t> found{0};
+        memory_accessor& accessor = target.accessor();
+        with_type(type, [&](auto sample) {
+            using value_type = decltype(sample);
+            with_test<value_type>(constraint, [&](auto test) {
+                const auto passes = [&](const uint8_t* current, const uint8_t* previous) {
+                    value_type value;
+                    value_type previous_value;
+                    std::memcpy(&value, current, sizeof(value));
+                    std::memcpy(&previous_value, previous, sizeof(value));
+                    return test(value, previous_value);
+                };
+                for_each_index(earlier.size(), cancel_flag, [&](size_t index) {
+                    const scan_block& before = earlier[index];
+                    scan_block& block = blocks[index];
+                    thread_local std::vector<uint8_t> buffer;
+                    std::vector<byte_range> ranges;
+                    if (before.is_dense()) {
+                        buffer.resize(std::max(buffer.size(), before.bytes.size()));
+                        read_ranges(accessor, before.first_address, buffer.data(), before.bytes.size(), ranges);
+                        block.kept.assign(before.kept.size(), 0);
+                        for (const auto& [begin, end] : ranges) {
+                            for (size_t slot = (begin + before.stride - 1) / before.stride; slot * before.stride + width <= end; ++slot) {
+                                const uint64_t bit = uint64_t{1} << (slot % 64);
+                                const size_t offset = slot * before.stride;
+                                if ((before.kept[slot / 64] & bit) != 0 && passes(buffer.data() + offset, before.bytes.data() + offset)) {
+                                    block.kept[slot / 64] |= bit;
+                                    ++block.count;
+                                }
+                            }
+                        }
+                        block.first_address = before.first_address;
+                        block.stride = before.stride;
+                        if (block.count > 0) {
+                            block.bytes.assign(buffer.begin(), buffer.begin() + static_cast<ptrdiff_t>(before.bytes.size()));
+                            pack(block, width);
+                        }
+                    } else {
+                        const uintptr_t start = before.few.front().address;
+                        const size_t size = before.few.back().address + width - start;
+                        buffer.resize(std::max(buffer.size(), size));
+                        read_ranges(accessor, start, buffer.data(), size, ranges);
+                        size_t range = 0;
+                        for (const auto& match : before.few) {
+                            const size_t offset = match.address - start;
+                            while (range < ranges.size() && ranges[range].second < offset + width) ++range;
+                            if (range == ranges.size()) break;
+                            if (ranges[range].first > offset || !passes(buffer.data() + offset, match.previous_value.data())) continue;
+                            scan_match updated;
+                            updated.address = match.address;
+                            std::memcpy(updated.previous_value.data(), buffer.data() + offset, width);
+                            block.few.push_back(updated);
+                        }
+                        block.count = block.few.size();
+                        block.few.shrink_to_fit();
+                    }
+                    found += block.count;
+                }, [&](size_t done) {
+                    if (progress_callback) progress_callback({done, earlier.size(), found.load()});
+                });
+            });
+        });
 
-        std::vector<scan_match> survivors;
-        survivors.reserve(matches.size());
-
-        window_reader reader(target.accessor());
-        const size_t total = matches.size();
-        size_t processed = 0;
-
-        for (const auto& match : matches) {
-            if (cancel_flag != nullptr
-                && cancel_flag->load(std::memory_order_relaxed)) {
-                break;
-            }
-
-            const uint8_t* current = reader.value_at(match.address, width);
-            if (current != nullptr
-                && evaluate_constraint(type, current, match.previous_value.data(),
-                                       true, constraint)) {
-                scan_match updated;
-                updated.address = match.address;
-                std::memcpy(updated.previous_value.data(), current, width);
-                survivors.push_back(updated);
-            }
-
-            ++processed;
-            if (progress_callback && (processed % (256 * 1024)) == 0) {
-                progress_callback({processed, total, survivors.size()});
-            }
+        history.push_back(matches);
+        matches = collect(blocks);
+        listed_matches.reset();
+        size_t history_memory = 0;
+        for (const auto& step : history) history_memory += step->memory_size;
+        while (history.size() > 1 && (history.size() > most_undo_steps || history_memory > most_undo_memory)) {
+            history_memory -= history.front()->memory_size;
+            history.erase(history.begin());
         }
-
-        matches = std::move(survivors);
-        if (progress_callback) {
-            progress_callback({total, total, matches.size()});
-        }
-        return matches.size();
+        if (progress_callback) progress_callback({1, 1, matches->count});
+        return matches->count;
     }
 
     void scan_session::undo() {
-        if (!have_undo) return;
-        matches = std::move(previous_matches);
-        previous_matches.clear();
-        have_undo = false;
+        if (history.empty()) return;
+        matches = std::move(history.back());
+        history.pop_back();
+        listed_matches.reset();
     }
 
     void scan_session::reset() {
-        matches.clear();
-        previous_matches.clear();
-        have_undo = false;
+        matches.reset();
+        listed_matches.reset();
+        history.clear();
         scanned = false;
+    }
+
+    const std::vector<scan_match>& scan_session::results() const {
+        if (!listed_matches) listed_matches = std::make_shared<const std::vector<scan_match>>(results_page(0, result_count()));
+        return *listed_matches;
+    }
+
+    std::vector<scan_match> scan_session::results_page(size_t first, size_t maximum) const {
+        return matches ? matches->page(first, maximum, scan_value_type_width(type)) : std::vector<scan_match>();
+    }
+
+    size_t scan_session::result_count() const noexcept {
+        return matches ? matches->count : 0;
     }
 }

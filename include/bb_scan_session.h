@@ -39,12 +39,15 @@
 #include <atomic>
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace bytebinder {
+    struct scan_result_set;
+
     /**
      * @brief Progress report emitted during a scan, for driving a progress bar.
      */
@@ -119,7 +122,8 @@ namespace bytebinder {
          * @brief Unknown-initial-value first scan. Records every aligned address
          *        in the filtered regions together with its current value, with
          *        no filtering, so later next_scan calls can compare against it.
-         *        This can record a very large result set. Returns the count.
+         *        The recorded set takes about as much memory as the regions
+         *        that were scanned. Returns the count.
          */
         size_t first_scan_unknown();
 
@@ -127,15 +131,19 @@ namespace bytebinder {
          * @brief Narrows the current result set, re-reading each surviving
          *        address and keeping those that satisfy @p constraint. Both
          *        operand comparisons and previous-relative comparisons are
-         *        valid here. Records the single previous result set for undo().
+         *        valid here. Keeps the result set from before for undo().
          *        Throws INVALID_OPERATION if no scan has run yet. Returns the
          *        surviving count.
          */
         size_t next_scan(const scan_constraint& constraint);
 
-        /// @brief Restores the result set from before the last next_scan. A
-        ///        single level of history is kept; a second undo is a no-op.
+        /// @brief Restores the result set from before the last next_scan. Can
+        ///        be repeated undo_count() times, after which it does nothing.
         void undo();
+
+        /// @brief How many next_scan calls can be undone. The oldest are given
+        ///        up when the history takes too much memory.
+        [[nodiscard]] size_t undo_count() const noexcept { return history.size(); }
 
         /// @brief Clears all results and history, returning to the pre-scan state.
         void reset();
@@ -143,11 +151,15 @@ namespace bytebinder {
         /// @brief True once a first scan has run and not been reset.
         [[nodiscard]] bool has_scanned() const noexcept { return scanned; }
 
-        /// @brief The surviving matches.
-        [[nodiscard]] const std::vector<scan_match>& results() const noexcept { return matches; }
+        /// @brief The surviving matches in the order of their addresses. Lists
+        ///        all of them, so prefer results_page() while there are many.
+        [[nodiscard]] const std::vector<scan_match>& results() const;
+
+        /// @brief Up to @p maximum surviving matches, from number @p first on.
+        [[nodiscard]] std::vector<scan_match> results_page(size_t first, size_t maximum) const;
 
         /// @brief The number of surviving matches.
-        [[nodiscard]] size_t result_count() const noexcept { return matches.size(); }
+        [[nodiscard]] size_t result_count() const noexcept;
 
         /// @brief The bound process.
         [[nodiscard]] const process& target_process() const noexcept { return target; }
@@ -163,9 +175,10 @@ namespace bytebinder {
         std::function<void(const scan_session_progress&)> progress_callback;
 
         bool scanned = false;
-        std::vector<scan_match> matches;
-        std::vector<scan_match> previous_matches;
-        bool have_undo = false;
+        std::shared_ptr<const scan_result_set> matches;
+        std::vector<std::shared_ptr<const scan_result_set>> history;
+        // What results() returns, listed when it is first asked for.
+        mutable std::shared_ptr<const std::vector<scan_match>> listed_matches;
 
         size_t run_first_scan(const scan_constraint* constraint);
     };

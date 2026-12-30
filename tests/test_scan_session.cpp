@@ -4,6 +4,7 @@
 #include "scan_test_accessor.h"
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 
 namespace {
@@ -110,4 +111,70 @@ TEST_CASE("scan_session rejects previous-relative first scans and late type chan
     session.first_scan(bb::scan_constraint::equals(0));
     REQUIRE_THROWS_AS(session.set_value_type(bb::scan_value_type::int16),
                       bb::memory_operation_exception);
+}
+
+TEST_CASE("scan_session undoes several scans and lists results in pages", "[scan_session]") {
+    const uintptr_t base = 0x90000000;
+    auto accessor = std::make_shared<scan_test_accessor>(base, 1024 * 1024);
+    for (size_t offset = 0; offset + 4 <= accessor->storage.size(); offset += 4) {
+        accessor->poke<int32_t>(offset, static_cast<int32_t>(offset / 4));
+    }
+
+    bb::process target(accessor);
+    bb::scan_session session(target, bb::scan_value_type::int32);
+    const size_t total = 1024 * 1024 / 4;
+    REQUIRE(session.first_scan_unknown() == total);
+    REQUIRE(session.next_scan(bb::scan_constraint::less_than(200000)) == 200000);
+    REQUIRE(session.next_scan(bb::scan_constraint::between(50000, 50009)) == 10);
+    REQUIRE(session.undo_count() == 2);
+
+    const auto page = session.results_page(4, 3);
+    REQUIRE(page.size() == 3);
+    REQUIRE(page.front().address == base + 50004 * 4);
+
+    session.undo();
+    REQUIRE(session.result_count() == 200000);
+    // Across blocks, which still hold all of their bytes.
+    const auto middle = session.results_page(16380, 10);
+    for (size_t index = 0; index < middle.size(); ++index) {
+        REQUIRE(middle[index].address == base + (16380 + index) * 4);
+    }
+    REQUIRE(session.results_page(199999, 10).size() == 1);
+    session.undo();
+    REQUIRE(session.result_count() == total);
+    REQUIRE(session.results().size() == total);
+    session.undo();
+    REQUIRE(session.result_count() == total);
+}
+
+TEST_CASE("scan_session scans every offset across window borders", "[scan_session]") {
+    const uintptr_t base = 0xA0000001;
+    auto accessor = std::make_shared<scan_test_accessor>(base, 300000);
+    const std::vector<size_t> offsets = {0, 65533, 65536 + 3, 131070, 299996};
+    for (const size_t offset : offsets) accessor->poke<int32_t>(offset, 0x12345678);
+
+    bb::process target(accessor);
+    bb::scan_session session(target, bb::scan_value_type::int32);
+    session.set_alignment(1);
+    REQUIRE(session.first_scan(bb::scan_constraint::equals(0x12345678)) == offsets.size());
+    for (const size_t offset : offsets) REQUIRE(contains_address(session.results(), base + offset));
+}
+
+TEST_CASE("scan_session finds floats by what is shown of them", "[scan_session]") {
+    const uintptr_t base = 0xB0000000;
+    auto accessor = std::make_shared<scan_test_accessor>(base, 64);
+    accessor->poke<float>(8, 99.8712f);
+    accessor->poke<float>(12, 99.9f);
+    accessor->poke<float>(16, std::numeric_limits<float>::quiet_NaN());
+
+    bb::process target(accessor);
+    bb::scan_session session(target, bb::scan_value_type::float32);
+    auto shown = bb::scan_constraint::equals(99.87);
+    REQUIRE(session.first_scan(shown) == 0);
+    shown.float_tolerance = 0.005;
+    REQUIRE(session.first_scan(shown) == 1);
+    REQUIRE(session.results().front().address == base + 8);
+
+    REQUIRE(session.first_scan_unknown() == 16);
+    REQUIRE(session.next_scan(bb::scan_constraint::changed()) == 0);
 }

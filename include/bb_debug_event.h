@@ -19,7 +19,10 @@ namespace bytebinder {
      *        watchpoint_slot names the hardware slot that fired (0..3), or -1 when
      *        the stop was not a hardware watchpoint. exit_code is meaningful for
      *        process_exited, and native_exception_code carries the raw OS code
-     *        (a Windows exception status or a POSIX signal number) for diagnosis.
+     *        (a Windows exception status, a POSIX signal number, or the Mach
+     *        exception type on macOS on Apple silicon) for diagnosis. For an
+     *        exception that is a refused memory access, accessed_address is the
+     *        address the thread tried to reach. It is 0 otherwise and on Linux.
      */
     struct debug_event {
         debug_event_kind kind = debug_event_kind::unknown;
@@ -29,5 +32,6 @@ namespace bytebinder {
         uint64_t exception_address = 0;
         uint32_t exit_code = 0;
         uint32_t native_exception_code = 0;
+        uint64_t accessed_address = 0;
     };
 }
