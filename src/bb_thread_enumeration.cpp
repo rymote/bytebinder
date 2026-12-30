@@ -24,10 +24,48 @@
 #endif
 
 namespace bytebinder {
+#if defined(_WIN32)
+    namespace {
+        using next_thread_function = LONG(NTAPI*)(HANDLE process, HANDLE thread, ACCESS_MASK access, ULONG attributes, ULONG flags, PHANDLE next_thread);
+
+        // A toolhelp snapshot covers every thread of the system, which can take over 100 ms.
+        // Returns false when the process cannot be walked this way.
+        bool list_threads_of_process(uint32_t process_id, std::vector<thread_entry>& threads) {
+            static const auto next_thread = reinterpret_cast<next_thread_function>(
+                reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtGetNextThread")));
+            if (next_thread == nullptr) return false;
+
+            HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, process_id);
+            if (process == nullptr) return false;
+
+            constexpr LONG no_more_entries = static_cast<LONG>(0x8000001A);
+            HANDLE current = nullptr;
+            LONG status = 0;
+            while (true) {
+                HANDLE next = nullptr;
+                status = next_thread(process, current, THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, 0, &next);
+                if (current != nullptr) CloseHandle(current);
+                if (status < 0) break;
+                current = next;
+                // A thread that has ended stays listed for as long as anyone holds a handle to it.
+                if (WaitForSingleObject(current, 0) == WAIT_TIMEOUT) {
+                    threads.push_back({static_cast<uint64_t>(GetThreadId(current))});
+                }
+            }
+            CloseHandle(process);
+            if (status == no_more_entries) return true;
+            threads.clear();
+            return false;
+        }
+    }
+#endif
+
     std::vector<thread_entry> list_threads(uint32_t process_id) {
         std::vector<thread_entry> threads;
 
 #if defined(_WIN32)
+        if (list_threads_of_process(process_id, threads)) return threads;
+
         HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snapshot == INVALID_HANDLE_VALUE) return threads;
 

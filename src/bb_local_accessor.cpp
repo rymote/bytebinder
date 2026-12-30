@@ -348,6 +348,16 @@ namespace bytebinder {
                 return candidate;
             }
         }
+#if defined(_WIN32)
+        // As with Windows itself, neither the case nor a missing extension matters.
+        const std::string wanted(name);
+        for (const auto& candidate : loaded_modules) {
+            const std::string name_without_extension = candidate.name.substr(0, candidate.name.rfind('.'));
+            if (_stricmp(candidate.name.c_str(), wanted.c_str()) == 0 || _stricmp(name_without_extension.c_str(), wanted.c_str()) == 0) {
+                return candidate;
+            }
+        }
+#endif
         return std::nullopt;
     }
 }
